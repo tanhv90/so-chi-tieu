@@ -602,7 +602,7 @@ function byDay(rows, ending, u) {
     return h`<div class="card" id="d${d}"><div class="day"><b>${day(d).getDate()}</b><div>${g === 0 ? 'Hôm nay' : g === -1 ? 'Hôm qua' : WD[day(d).getDay()]}<br><span class="mute">tháng ${day(d).getMonth() + 1}, ${day(d).getFullYear()}</span></div><div><strong>${signed(net, u)}</strong>${ending != null && S.set.daily === '1' && h`<br><span class="mute">Còn ${money(bal, u)}</span>`}</div></div>${ts.map(t => txRow(t))}</div>`
   })
 }
-const walletRow = (w, tail) => h`<button class="row" data-a="pick" data-v="${w.id}">${dot(w)}<span class="m"><p>${w.name}</p><p class="mute">${money(w.balance, w.unit)}</p></span>${tail}</button>`
+const walletRow = (w, tail) => h`<button class="row" data-a="pick" data-v="${w.id}">${dot(w)}<span class="m"><p>${w.name}</p><p class="mute">${w.locked > 0 ? `Dùng được ${money(w.balance - w.locked, w.unit)}` : money(w.balance, w.unit)}</p></span>${tail}</button>`
 
 /** Gộp tổng theo nhóm con vào nhóm cha. */
 function roll(cats, kind) {
@@ -697,13 +697,13 @@ tabs.home = {
     const avg = Array.from({ length: len }, (_, i) => olds.reduce((n, a) => n + a[i], 0) / 3)
     const diff = avg[upto - 1] ? Math.round((cur[upto - 1] / avg[upto - 1] - 1) * 100) : null
     const src = ui.top === 'week' ? week : rep, top = roll(src.categories, 'expense').slice(0, 3)
-    const bills = dueBills()
-    return h`<div class="top"><div><p class="big">${money(total())}<button class="ic" style="display:inline-grid;vertical-align:middle" data-a="hide" aria-label="${S.hide ? 'Hiện' : 'Ẩn'} số tiền">${icon(S.hide ? 'eye-off' : 'eye')}</button></p><button class="link" data-a="assets" style="padding:0">Tổng tài sản, xem chi tiết</button></div>
+    const bills = dueBills(), assets = assetGroups().list, held = k => assets.find(x => x.key === k).value
+    return h`<div class="top"><div><p class="big">${money(total())}<button class="ic" style="display:inline-grid;vertical-align:middle" data-a="hide" aria-label="${S.hide ? 'Hiện' : 'Ẩn'} số tiền">${icon(S.hide ? 'eye-off' : 'eye')}</button></p>${held('save') > 0 && h`<p class="mute">Dùng được ${money(held('cash'))}<br>Đang gửi ${money(held('save'))}</p>`}<button class="link" data-a="assets" style="padding:0">Tổng tài sản, xem chi tiết</button></div>
       <button class="ic" data-a="search" aria-label="Tìm giao dịch">${icon('search')}</button><button class="ic" data-a="bills" aria-label="Hoá đơn sắp đến hạn">${icon('bell')}${bills.length > 0 && h`<b>${bills.length}</b>`}</button></div>
       ${backupLate() && h`<div class="card"><button class="f" data-a="settings">${icon('circle-alert')}<span class="m red">${backupLate()}<small>Bấm để xem chi tiết</small></span>${icon('chevron-right')}</button></div>`}
       ${noticeCards()}${dueCards()}${billCards()}${depositNews()}
       <div class="cols"><section><div class="cap"><h2>Ví của tôi</h2><button class="link" data-a="wallets">Xem tất cả</button></div>
-      <div class="card">${active().slice(0, pc() ? 6 : 3).map(w => h`<button class="row" data-a="wallet" data-v="${w.id}">${dot(w)}<span class="m"><p>${w.name}</p></span><span class="e">${money(w.balance, w.unit)}</span></button>`)}</div>
+      <div class="card">${active().slice(0, pc() ? 6 : 3).map(w => h`<button class="row" data-a="wallet" data-v="${w.id}">${dot(w)}<span class="m"><p>${w.name}</p>${savedNote(w)}</span>${walletMoney(w)}</button>`)}</div>
       </section><section><div class="cap"><h2>Báo cáo tháng này</h2><button class="link" data-a="report">Xem báo cáo</button></div>
       <div class="card pad"><div class="two"><button class="red" data-a="trend" data-v="expense" aria-pressed="${k === 'expense'}"><span class="mute">Tổng đã chi</span><strong>${money(rep.flows.expense)}</strong></button><button class="blue" data-a="trend" data-v="income" aria-pressed="${k === 'income'}"><span class="mute">Tổng thu</span><strong>${money(rep.flows.income)}</strong></button></div>
         <div style="padding-top:16px">${lineChart(cur, avg, len, k === 'expense' ? 'var(--red)' : 'var(--blue)')}</div>
@@ -739,9 +739,10 @@ tabs.book = {
     const offs = [...Array(ui.mode === 'year' ? 6 : 18).keys()].map(i => -i).reverse()
     const month = ui.mode === 'month' && ui.off !== FUTURE
     const ahead = ui.off === FUTURE ? S.schedules.filter(s => s.next_date && (!ui.wallet || s.wallet_id === ui.wallet)) : []
-    return h`<div class="head"><div class="top"><span class="ic"></span><div class="mid"><p class="mute">Số dư</p><p class="big">${money(w ? w.balance : total(), u)}</p></div><button class="ic" data-a="more" aria-label="Thêm lựa chọn">${icon('ellipsis-vertical')}</button></div>
+    return h`<div class="head"><div class="top"><span class="ic"></span><div class="mid">${w?.locked > 0 ? h`<p class="mute">Dùng được</p><p class="big ${w.balance < w.locked ? 'red' : ''}">${money(w.balance - w.locked, u)}</p><p class="mute">Số dư ${money(w.balance, u)}</p>` : h`<p class="mute">Số dư</p><p class="big">${money(w ? w.balance : total(), u)}</p>`}</div><button class="ic" data-a="more" aria-label="Thêm lựa chọn">${icon('ellipsis-vertical')}</button></div>
       <div style="text-align:center;padding:0 16px 8px"><button class="pill" data-a="wallet">${w ? dot(w, 'sm') : icon('wallet')}${w ? w.name : 'Tổng các ví'}${icon('chevron-down')}</button></div>
       <div class="tabs">${offs.map(o => h`<button data-a="off" data-v="${o}" aria-pressed="${o === ui.off}">${range(ui.mode, o).label}</button>`)}<button data-a="off" data-v="1" aria-pressed="${ui.off === FUTURE}">Tương lai</button></div></div>
+      ${w?.locked > 0 && savedCard(w)}
       <div class="split"><div><div class="sum">${S.set.overview === 'balance' ? h`<div><span class="mute">Số dư đầu</span><span>${money(rep.opening, u)}</span></div><div><span class="mute">Số dư cuối</span><span>${money(rep.ending, u)}</span></div>` : h`<div><span class="mute">Tiền vào</span><span class="blue">${money(f.inflow, u)}</span></div><div><span class="mute">Tiền ra</span><span class="red">${money(f.outflow, u)}</span></div>`}
         <div class="net">${signed(f.inflow - f.outflow, u)}</div>
         <div class="acts">${ui.off !== FUTURE && h`<button class="link" data-a="report">Xem báo cáo kỳ này</button>`}${month && !pc() && h`<button class="link" data-a="cal">${ui.cal ? 'Ẩn lịch' : 'Hiện lịch'}</button>`}</div></div>
@@ -772,6 +773,7 @@ tabs.book = {
     cal: () => { ui.cal = !ui.cal; return drawTab() },
     jump: d => { const el = document.getElementById(`d${d}`); el ? el.scrollIntoView({ block: 'center', behavior: 'smooth' }) : openForm({ date: d }) },
     wallet: () => pickWallet(id => { ui.wallet = id; return drawTab() }, true),
+    saved: id => walletPage(Number(id)),
     report: () => reportPage(ui.mode, ui.off, ui.wallet),
     sched: id => scheduleForm(S.schedules.find(s => s.id === Number(id))),
     more: () => menu([
@@ -1058,8 +1060,8 @@ function adjustForm(id) {
 // ---------- Ví ----------
 function walletList() {
   const extra = w => w.kind === 'goal' ? h`<p class="mute">Đạt ${Math.max(0, Math.round(w.balance / w.goal_amount * 100))}% của ${money(w.goal_amount)}</p><div class="bar"><i style="width:${Math.max(0, Math.min(100, w.balance / w.goal_amount * 100))}%"></i></div>`
-    : w.kind === 'credit' ? h`<p class="mute">Còn dùng được ${money(w.credit_limit + w.balance)}${w.due_day > 0 && `, trả trước ngày ${w.due_day}`}</p>` : w.unit !== 'VND' ? h`<p class="mute">${priceOf(w.unit) ? `Trị giá ${money(w.value)}` : 'Chưa có giá'}</p>` : w.locked ? h`<p class="mute">Dùng được ${money(w.balance - w.locked)}</p>` : ''
-  const group = (label, ws) => ws.length > 0 && h`<div class="cap"><h2>${label}</h2></div><div class="card">${ws.map(w => h`<button class="row" data-a="edit" data-v="${w.id}">${dot(w)}<span class="m"><p>${w.name}</p>${extra(w)}</span><span class="e">${money(w.balance, w.unit)}</span></button>`)}</div>`
+    : w.kind === 'credit' ? h`<p class="mute">Còn dùng được ${money(w.credit_limit + w.balance)}${w.due_day > 0 && `, trả trước ngày ${w.due_day}`}</p>` : w.unit !== 'VND' ? h`<p class="mute">${priceOf(w.unit) ? `Trị giá ${money(w.value)}` : 'Chưa có giá'}</p>` : ''
+  const group = (label, ws) => ws.length > 0 && h`<div class="cap"><h2>${label}</h2></div><div class="card">${ws.map(w => h`<button class="row" data-a="edit" data-v="${w.id}">${dot(w)}<span class="m"><p>${w.name}</p>${extra(w)}${savedNote(w)}</span>${walletMoney(w)}</button>`)}</div>`
   return open({
     title: 'Ví của tôi',
     side: () => h`<button class="ic" data-a="new" aria-label="Thêm ví">${icon('plus')}</button>`,
@@ -1146,8 +1148,9 @@ function walletPage(id) {
     side: () => w ? h`<button class="ic" data-a="edit" aria-label="Sửa ví">${icon('pencil')}</button>` : h`<span class="ic"></span>`,
     body() {
       if (!w) return empty('wallet', 'Ví này đã được xoá')
-      const u = w.unit, p = priceOf(u), ds = S.deposits.filter(d => d.wallet_id === id), live = ds.filter(d => !d.closed_date), old = ds.filter(d => d.closed_date)
-      return h`<div class="card pad"><div style="display:flex;gap:14px;align-items:center">${dot(w)}<div><p class="mute">Số dư</p><p class="big">${money(w.balance, u)}</p></div></div>${w.locked > 0 && facts([['Tiền dùng được', money(w.balance - w.locked, u), w.balance < w.locked ? 'red' : ''], ['Đang gửi tiết kiệm', money(w.locked, u)]])}</div>
+      const u = w.unit, p = priceOf(u), ds = S.deposits.filter(d => d.wallet_id === id), live = ds.filter(d => !d.closed_date), old = ds.filter(d => d.closed_date), soon = nextDue(w)
+      return h`<div class="card pad"><div style="display:flex;gap:14px;align-items:center">${dot(w)}<div><p class="mute">${w.locked > 0 ? 'Dùng được' : 'Số dư'}</p><p class="big ${w.balance < w.locked ? 'red' : ''}">${money(w.balance - w.locked, u)}</p></div></div>${w.locked > 0 && facts([['Đang gửi tiết kiệm', money(w.locked, u)], ['Số dư trong ví', money(w.balance, u)]])}</div>
+        ${soon && h`<div class="cap"><h2>Sắp tới hạn</h2></div><div class="card pad"><p class="mute">${dueIn(soon.date)}</p><p class="big">${money(soon.back || soon.principal, u)}</p><p class="mute">${soon.names}: ${soon.closes ? 'tiền về ví, lúc đó dùng được' : soon.back ? 'chỉ tiền lãi về ví, tiền gốc gửi tiếp' : 'gửi tiếp cả gốc và lãi, chưa dùng được'}</p></div>`}
         ${u !== 'VND' && (p ? h`<div class="card pad">${facts([[`Giá mua vào ngày ${dmy(S.prices.find(x => x.unit === u).date)}`, `${num(p)} ₫/${lotOf(u)}`], ['Trị giá', money(w.value)], ['Tiền vốn', money(w.cost)], w.balance > 0 && ['Vốn trung bình', `${num(Math.round(w.cost / w.balance * UNITS[u].scale * UNITS[u].lot))} ₫/${lotOf(u)}`], ['Đang lời/lỗ (chưa bán)', ...gain(w.value - w.cost)], ['Đã lời/lỗ (đã bán, đã tiêu)', ...gain(w.realized)]])}</div>` : h`<div class="card"><button class="f" data-a="price">${icon('circle-alert')}<span class="m">Chưa có giá ${UNITS[u].name}<small>Bấm để nhập giá, khi đó ví mới được cộng vào tổng</small></span>${icon('chevron-right')}</button></div>`)}
         ${!isGold(u) && w.kind === 'basic' && h`<div class="cap"><h2>Sổ tiết kiệm</h2><button class="link" data-a="save">Mở sổ</button></div>${live.length ? h`<div class="card">${live.map(depositRow)}</div>` : h`<div class="card pad"><p class="mute">Chưa có sổ nào trong ví này.</p></div>`}${old.length > 0 && h`<div class="cap"><h2>Đã tất toán</h2></div><div class="card">${old.map(depositRow)}</div>`}`}
         <div class="card pad"><button class="btn soft" data-a="txs">Xem giao dịch</button><button class="btn soft" data-a="adjust">Điều chỉnh số dư</button></div>`
@@ -1294,8 +1297,35 @@ const openDeposits = () => S.deposits.filter(d => !d.closed_date)
 const pct = r => `${(r / 100).toLocaleString('vi-VN', { maximumFractionDigits: 2 })}%`
 const PAYOUT = { end: 'Cuối kỳ', month: 'Hằng tháng', start: 'Trả trước' }
 const ON_END = { close: 'Trả gốc và lãi về ví', all: 'Gửi tiếp cả gốc và lãi', principal: 'Gửi tiếp tiền gốc' }
+const AT_END = { close: 'trả về ví', all: 'gửi tiếp cả gốc và lãi', principal: 'gửi tiếp tiền gốc' }
+/** Số tiền về ví, dùng được ngay, vào đúng ngày đáo hạn. Cùng cách tính với `advance` trong `src/savings.blood`. */
+function backAtEnd(d) {
+  const renew = d.on_end !== 'close', end = d.end_date
+  if (d.payout === 'start') return renew ? interest(d.principal, d.rate, gap(end, d.term_unit === 'month' ? addMonths(end, d.term) : plus(end, d.term))) : d.principal
+  const got = d.payout === 'end' ? d.expect : interest(d.principal, d.rate, gap(addMonths(d.start_date, d.term - 1), end))
+  return !renew ? d.principal + got : d.on_end === 'all' && d.payout === 'end' ? 0 : got
+}
+/** Lần đáo hạn gần nhất của một ví; các sổ đáo hạn cùng ngày được cộng lại. */
+function nextDue(w) {
+  const all = openDeposits().filter(d => d.wallet_id === w.id), date = all.map(d => d.end_date).sort()[0], ds = all.filter(d => d.end_date === date)
+  const sum = f => ds.reduce((n, d) => n + f(d), 0)
+  return ds.length > 0 && { date, count: all.length, back: sum(backAtEnd), principal: sum(d => d.principal), closes: ds.some(d => d.on_end === 'close'), names: ds.map(d => d.name).join(', ') }
+}
+const dueIn = date => `${dmy(date)}, ${gap(today(), date) > 0 ? `còn ${gap(today(), date)} ngày` : 'hôm nay'}`
+const shortMoney = (n, u) => S.hide ? '••••••' : u === 'VND' ? short(n) : money(n, u)
+/** Hai dòng nhỏ dưới tên ví có sổ tiết kiệm: đang gửi bao nhiêu, lần tới hạn gần nhất được bao nhiêu. */
+function savedNote(w) {
+  const x = w.locked > 0 && nextDue(w)
+  return x && h`<p class="mute" style="white-space:normal">Đang gửi ${money(w.locked, w.unit)}</p><p class="mute" style="white-space:normal">${dmy(x.date)} ${x.back ? `${x.closes ? 'về' : 'lãi'} ${shortMoney(x.back, w.unit)}` : 'gửi tiếp'}</p>`
+}
+/** Số bên phải của một ví: có sổ tiết kiệm thì là tiền dùng được, không thì là số dư. */
+const walletMoney = w => h`<span class="e">${w.locked > 0 ? h`<b class="${w.balance < w.locked ? 'red' : ''}">${money(w.balance - w.locked, w.unit)}</b><br><span class="mute">dùng được</span>` : money(w.balance, w.unit)}</span>`
+function savedCard(w) {
+  const x = nextDue(w)
+  return x && h`<div class="card" style="margin-top:12px"><button class="f" data-a="saved" data-v="${w.id}">${icon('piggy-bank')}<span class="m">${x.count} sổ tiết kiệm, ${money(w.locked, w.unit)}<small>Tới hạn gần nhất ${dmy(x.date)}, ${x.back ? `${x.closes ? 'nhận về' : 'nhận lãi'} ${money(x.back, w.unit)}` : 'gửi tiếp cả gốc và lãi'}</small></span>${icon('chevron-right')}</button></div>`
+}
 const termText = d => `${d.term} ${d.term_unit === 'month' ? 'tháng' : 'ngày'}`
-const depositRow = d => h`<button class="row ${d.closed_date ? 'ghosted' : ''}" data-a="deposit" data-v="${d.id}">${dot({ icon: 'piggy-bank', color: '#3f8fd6' })}<span class="m"><p>${d.name}</p><p class="mute">${termText(d)}, ${pct(d.rate)}/năm</p><p class="mute">${d.closed_date ? `Tất toán ${dmy(d.closed_date)}` : `Đáo hạn ${dmy(d.end_date)}`}</p></span><span class="e">${money(d.principal, unitOf(d.wallet_id))}<br><span class="blue">+${money(d.closed_date ? d.earned : d.expect, unitOf(d.wallet_id))}</span></span></button>`
+const depositRow = d => h`<button class="row ${d.closed_date ? 'ghosted' : ''}" data-a="deposit" data-v="${d.id}">${dot({ icon: 'piggy-bank', color: '#3f8fd6' })}<span class="m"><p>${d.name}</p><p class="mute">${termText(d)}, ${pct(d.rate)}/năm</p><p class="mute" style="white-space:normal">${d.closed_date ? `Tất toán ${dmy(d.closed_date)}` : `${dmy(d.end_date)} ${AT_END[d.on_end]}`}</p></span><span class="e">${money(d.principal, unitOf(d.wallet_id))}<br><span class="blue">+${money(d.closed_date ? d.earned : d.expect, unitOf(d.wallet_id))}</span></span></button>`
 /** Việc cần để ý ở Tổng quan: sổ sắp đáo hạn và sổ vừa tự gửi tiếp. */
 function depositNews() {
   const news = openDeposits().filter(d => d.review || d.end_date <= plus(today(), 7))
@@ -1324,7 +1354,7 @@ function depositPage(id) {
       const u = unitOf(d.wallet_id), len = gap(d.start_date, d.end_date), gone = Math.max(0, Math.min(len, gap(d.start_date, today()))), live = !d.closed_date
       return h`${d.review && h`<div class="card pad"><p>Kỳ này được app tự mở với lãi suất cũ ${pct(d.rate)}. Ngân hàng có đổi lãi suất không?</p><button class="btn soft" data-a="edit" style="margin-top:10px">Kiểm tra và lưu lại</button></div>`}
         <div class="card pad"><p class="mute">Tiền gốc</p><p class="big">${money(d.principal, u)}</p>${live && h`<div class="bar"><i style="width:${gone / len * 100}%"></i></div><p class="mute">${gap(today(), d.end_date) > 0 ? `Còn ${gap(today(), d.end_date)} ngày` : 'Đáo hạn hôm nay'}</p>`}</div>
-        <div class="card pad">${facts([['Ví', wal(d.wallet_id)?.name], ['Lãi suất', `${pct(d.rate)}/năm`], ['Lãi suất nếu rút sớm', `${pct(d.early_rate)}/năm`], ['Ngày gửi', dmy(d.start_date)], ['Kỳ hạn', termText(d)], [live ? 'Đáo hạn' : 'Tất toán', dmy(live ? d.end_date : d.closed_date)], ['Nhận lãi', PAYOUT[d.payout]], live && ['Khi đáo hạn', ON_END[d.on_end]], ['Lãi đã ghi vào sổ', money(d.earned, u)], live && ['Lãi còn sẽ nhận', money(d.expect, u), 'blue'], live && d.on_end === 'close' && ['Nhận về khi đáo hạn', money(d.principal + (d.payout === 'end' ? d.expect : 0), u)], d.note && ['Ghi chú', d.note]])}</div>
+        <div class="card pad">${facts([['Ví', wal(d.wallet_id)?.name], ['Lãi suất', `${pct(d.rate)}/năm`], ['Lãi suất nếu rút sớm', `${pct(d.early_rate)}/năm`], ['Ngày gửi', dmy(d.start_date)], ['Kỳ hạn', termText(d)], [live ? 'Đáo hạn' : 'Tất toán', dmy(live ? d.end_date : d.closed_date)], ['Nhận lãi', PAYOUT[d.payout]], live && ['Khi đáo hạn', ON_END[d.on_end]], ['Lãi đã ghi vào sổ', money(d.earned, u)], live && ['Lãi còn sẽ nhận', money(d.expect, u), 'blue'], live && d.on_end === 'close' && ['Nhận về khi đáo hạn', money(backAtEnd(d), u)], d.note && ['Ghi chú', d.note]])}</div>
         ${rows.length > 0 && h`<div class="cap"><h2>Lãi đã ghi</h2></div><div class="card">${rows.map(t => txRow(t, true))}</div>`}
         <div class="card pad">${live && h`<button class="btn soft" data-a="out">Tất toán sớm hoặc rút một phần</button>`}<button class="btn bad" data-a="del">Xoá sổ nhập nhầm</button></div>`
     },
