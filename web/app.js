@@ -776,7 +776,10 @@ tabs.book = {
     saved: id => walletPage(Number(id)),
     report: () => reportPage(ui.mode, ui.off, ui.wallet),
     sched: id => scheduleForm(S.schedules.find(s => s.id === Number(id))),
+    newDeposit: id => depositForm({ wallet_id: Number(id) }),
     more: () => menu([
+      ...(!ui.wallet || canSave(wal(ui.wallet)) ? [['piggy-bank', 'Mở sổ tiết kiệm', () => depositForm(ui.wallet ? { wallet_id: ui.wallet } : {})]] : []),
+      ...(!ui.wallet && S.deposits.length ? [['landmark', 'Xem sổ tiết kiệm', depositList]] : []),
       ['calendar', 'Đổi khoảng thời gian', () => menu(Object.entries(MODES).map(([k, v]) => ['calendar-days', `Theo ${v.toLowerCase()}`, () => { ui.mode = k; ui.off = 0; return drawTab() }]))],
       [ui.byCat ? 'list' : 'layers', ui.byCat ? 'Xem theo ngày' : 'Xem theo nhóm', () => { ui.byCat = !ui.byCat; return drawTab() }],
       ['search', 'Tìm giao dịch', searchPage],
@@ -1293,6 +1296,8 @@ function rateForm(m) {
 }
 
 // ---------- Sổ tiết kiệm ----------
+/** Ví mở được sổ tiết kiệm: ví cơ bản còn dùng, không phải vàng. */
+const canSave = w => !!w && !w.archived && w.kind === 'basic' && !isGold(w.unit)
 const openDeposits = () => S.deposits.filter(d => !d.closed_date)
 const pct = r => `${(r / 100).toLocaleString('vi-VN', { maximumFractionDigits: 2 })}%`
 const PAYOUT = { end: 'Cuối kỳ', month: 'Hằng tháng', start: 'Trả trước' }
@@ -1322,7 +1327,7 @@ function savedNote(w) {
 const walletMoney = w => h`<span class="e">${w.locked > 0 ? h`<b class="${w.balance < w.locked ? 'red' : ''}">${money(w.balance - w.locked, w.unit)}</b><br><span class="mute">dùng được</span>` : money(w.balance, w.unit)}</span>`
 function savedCard(w) {
   const x = nextDue(w)
-  return x && h`<div class="card" style="margin-top:12px"><button class="f" data-a="saved" data-v="${w.id}">${icon('piggy-bank')}<span class="m">${x.count} sổ tiết kiệm, ${money(w.locked, w.unit)}<small>Tới hạn gần nhất ${dmy(x.date)}, ${x.back ? `${x.closes ? 'nhận về' : 'nhận lãi'} ${money(x.back, w.unit)}` : 'gửi tiếp cả gốc và lãi'}</small></span>${icon('chevron-right')}</button></div>`
+  return x && h`<div class="card" style="margin-top:12px"><button class="f" data-a="saved" data-v="${w.id}">${icon('piggy-bank')}<span class="m">${x.count} sổ tiết kiệm, ${money(w.locked, w.unit)}<small>Tới hạn gần nhất ${dmy(x.date)}, ${x.back ? `${x.closes ? 'nhận về' : 'nhận lãi'} ${money(x.back, w.unit)}` : 'gửi tiếp cả gốc và lãi'}</small></span>${icon('chevron-right')}</button>${canSave(w) && h`<button class="f" data-a="newDeposit" data-v="${w.id}" style="color:var(--green-ink);font-weight:600">${icon('plus')}<span class="m">Mở sổ mới</span></button>`}</div>`
 }
 const termText = d => `${d.term} ${d.term_unit === 'month' ? 'tháng' : 'ngày'}`
 const depositRow = d => h`<button class="row ${d.closed_date ? 'ghosted' : ''}" data-a="deposit" data-v="${d.id}">${dot({ icon: 'piggy-bank', color: '#3f8fd6' })}<span class="m"><p>${d.name}</p><p class="mute">${termText(d)}, ${pct(d.rate)}/năm</p><p class="mute" style="white-space:normal">${d.closed_date ? `Tất toán ${dmy(d.closed_date)}` : `${dmy(d.end_date)} ${AT_END[d.on_end]}`}</p></span><span class="e">${money(d.principal, unitOf(d.wallet_id))}<br><span class="blue">+${money(d.closed_date ? d.earned : d.expect, unitOf(d.wallet_id))}</span></span></button>`
@@ -1367,7 +1372,7 @@ function depositPage(id) {
 const rateField = (name, label, v) => h`<div class="f">${icon('percent')}<label><small>${label}</small><input name="${name}" id="${name}" type="text" inputmode="decimal" autocomplete="off" placeholder="0" value="${v ? String(v / 100).replace('.', ',') : ''}"></label><b class="mute">%/năm</b></div>`
 const readRate = i => Math.round(Number(i.value.replace(',', '.').replace(/[^\d.]/g, '')) * 100) || 0
 function depositForm(init = {}) {
-  const banks = active().filter(w => w.kind === 'basic' && !isGold(w.unit))
+  const banks = active().filter(canSave)
   if (!banks.length) return toast('Hãy tạo ví ngân hàng trước')
   const m = { id: 0, wallet_id: (banks.find(w => w.icon === 'landmark' || isBank(w.icon)) || banks[0]).id, name: 'Sổ tiết kiệm', principal: 0, rate: 0, early_rate: 10, start_date: today(), term: 6, term_unit: 'month', payout: 'end', on_end: 'close', note: '', past: true, ...init }
   const was = init.id ? init.principal : 0
@@ -1399,7 +1404,7 @@ function depositForm(init = {}) {
       start_date: i => { m.start_date = i.value; if (i.value) page.again() },
     },
     on: {
-      wallet: () => pickWallet(id => { const w = wal(id); if (w.kind !== 'basic' || isGold(w.unit)) throw new Error('Chọn ví cơ bản bằng tiền đồng hoặc ngoại tệ'); if (w.unit !== unitOf(m.wallet_id)) m.principal = 0; m.wallet_id = id; page.again() }),
+      wallet: () => pickWallet(id => { const w = wal(id); if (!canSave(w)) throw new Error('Chọn ví cơ bản bằng tiền đồng hoặc ngoại tệ'); if (w.unit !== unitOf(m.wallet_id)) m.principal = 0; m.wallet_id = id; page.again() }),
       save: () => {
         if (m.id && was !== m.principal && m.paid) throw new Error('Sổ đã nhận lãi nên không đổi được tiền gốc')
         return commit(`/api/deposits?today=${today()}&past=${m.past && m.start_date < today() ? 1 : 0}`, 'POST', m, m.id ? 'Đã lưu sổ' : 'Đã mở sổ tiết kiệm')
