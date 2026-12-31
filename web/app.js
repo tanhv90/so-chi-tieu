@@ -445,7 +445,8 @@ function open(page) {
   page.el.setAttribute('aria-label', page.title)
   stack.push(page)
   // Lịch sử còn thừa bước từ lần đóng trước thì dùng lại, không thêm.
-  history[depth() >= stack.length ? 'replaceState' : 'pushState']({ depth: stack.length }, '')
+  const at = below() + stack.length
+  history[depth() >= at ? 'replaceState' : 'pushState']({ depth: at }, '')
   page.el.innerHTML = h`<header><button class="ic" data-a="back" aria-label="Đóng">${icon(page.close ? 'x' : 'chevron-left')}</button><h1>${page.title}</h1><span class="ic"></span></header><div class="body"></div>`
   $('#pages').append(page.el)
   bind(page.el, page)
@@ -453,16 +454,19 @@ function open(page) {
 }
 let closing = null
 const depth = () => history.state?.depth || 0
+/** Đứng ở tab khác Tổng quan thì lịch sử có thêm một bước, để vuốt lùi về Tổng quan thay vì thoát app. */
+const below = () => ui.tab === 'home' ? 0 : 1
 /** Đóng `n` trang trên cùng, chờ trình duyệt lùi lịch sử xong. Số bước lùi tính từ lịch sử thật, nên lỡ lệch một lần thì lần sau tự khớp lại. */
 const back = (n = 1) => new Promise(ok => {
-  const left = Math.max(0, stack.length - n), steps = depth() - left
+  const left = Math.max(0, stack.length - n), steps = depth() - left - below()
   const done = closing = () => { clearTimeout(timer); closing = null; while (stack.length > left) stack.pop().el.remove(); ok() }
   // Trình duyệt không báo đã lùi thì tự đóng, kẻo app đứng chờ mãi.
   const timer = setTimeout(() => { if (closing === done) done() }, steps > 0 ? 1000 : 0)
   if (steps > 0) history.go(-steps)
 })
 addEventListener('popstate', () => {
-  while (stack.length > depth()) stack.pop().el.remove()
+  while (stack.length && stack.length + below() > depth()) stack.pop().el.remove()
+  if (below() > depth()) { ui.tab = 'home'; guard(drawTab) }
   if ($('#sheet').open) $('#sheet').close()
   closing?.()
 })
@@ -1926,7 +1930,7 @@ async function wipeAll(key) {
   clearTimeout(snapTimer); localStorage.removeItem('snapshot')
   if (local.on) { await Store.lock('sync', () => Store.lock('ledger', Store.wipe)); Object.assign(local, { on: false, image: null, queue: [] }) }
   ui.tab = 'home'; ui.wallet = 0
-  if (stack.length) await back(stack.length)
+  await back(stack.length)
   await refresh(); toast('Đã xoá dữ liệu')
   startKeeping()
 }
@@ -2017,7 +2021,12 @@ async function drawTab() {
   drawMic()
   if (!first && !bad) snap()
 }
-const go = t => { ui.tab = t; return drawTab() }
+async function go(t) {
+  ui.tab = t
+  if (t === 'home') await back(0)
+  else if (depth() < 1) history.pushState({ depth: 1 }, '')
+  return drawTab()
+}
 $('#nav').addEventListener('click', e => { const b = e.target.closest('button'); if (b && !closing) guard(async () => {
   const { v } = b.dataset
   if (!v && stack.at(-1)?.form) return
@@ -2078,7 +2087,9 @@ async function openAt(target) {
 }
 
 const first = new URLSearchParams(location.search)
-history.replaceState({ depth: 0 }, '', '/')
+// Tải lại app khi đang ở trang trong: lùi về bước đầu, kẻo còn những bước vuốt lùi không làm gì.
+if (depth() > 0 && !location.search) history.go(-depth())
+else history.replaceState({ depth: 0 }, '', '/')
 async function start() {
   step('đọc sổ trong máy')
   if (canKeep) core().catch(() => {}) // nạp song song với việc đọc sổ
