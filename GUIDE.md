@@ -128,7 +128,7 @@ docker compose logs --tail 8 notifier
 
 **Khoản lặp lại hằng tháng (YouTube, internet):** lúc thêm khoản chi, bật **Lặp lại hằng tháng**. Tới ngày đó các tháng sau, khoản này hiện ở Tổng quan để chọn Lưu vào sổ, Bỏ qua kỳ này hoặc Để sau. Chưa chọn thì app không ghi gì. Sửa hay xoá lịch ở Tài khoản → Hoá đơn.
 
-**Ví mặc định:** Tài khoản → Cài đặt → **Ví mặc định**. Ví này tự điền khi thêm giao dịch và khi nói mà không nhắc tên ví; mỗi người chọn riêng. Đang lọc một ví ở tab Sổ thì app điền ví đó.
+**Ví mặc định:** Tài khoản → Cài đặt → **Ví mặc định**. Ví này tự điền khi thêm giao dịch và khi nói mà không nhắc tên ví; mỗi máy chọn riêng, không đồng bộ. Đang lọc một ví ở tab Sổ thì app điền ví đó.
 
 ## 8. Dự toán năm và sổ nợ
 

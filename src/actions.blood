@@ -167,9 +167,11 @@ pub fn change(c: Call) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
         19u32 => { save_setting(decode<Setting>(c)?)?; 0 },
         // Bảng giá, nơi nhận thông báo và danh sách thao tác đã gộp được giữ lại.
         20u32 => {
-            for table in ["transactions", "deposits", "budgets", "events", "schedules", "settings", "wallets", "categories", "plans", "plan_lines", "notices", "merged", "pushed", "history"] {
+            for table in ["transactions", "deposits", "budgets", "events", "schedules", "wallets", "categories", "plans", "plan_lines", "notices", "merged", "pushed", "history"] {
                 let _ = sql"DELETE FROM ${sql.ident(table)}".exec()?
             }
+            // Máy đang ẩn số tiền thì thông báo tới máy đó vẫn phải ẩn.
+            let _ = sql"DELETE FROM settings WHERE key NOT LIKE 'hide:%'".exec()?
             0
         },
         25u32 => save_deposit(decode<Deposit>(c)?, clean_date(ask_for(c, "today"))?, ask_for(c, "past") == "1")?,

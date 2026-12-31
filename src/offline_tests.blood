@@ -77,6 +77,37 @@ test "hộp thư gửi mỗi lời nhắc một lần cho từng máy" {
     }
 }
 
+test "mỗi máy tự chọn ẩn số tiền trong thông báo" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = a_wallet()?
+        let _ = save_schedule(Schedule { kind: "bill", wallet_id: w, category_id: food()?, amount: 120_000, note: "Tiền nước", freq: "month", start_date: "2026-02-15" }, "2026-03-01")?
+        let one: str = "https://fcm.googleapis.com/fcm/send/1"
+        let two: str = "https://fcm.googleapis.com/fcm/send/2"
+        save_push(phone(one, ""))?
+        save_push(phone(two, "0"))?
+        // Lựa chọn chung của bản app cũ chỉ còn áp cho máy chưa báo lựa chọn riêng.
+        let _ = sql"INSERT INTO settings(key, value) VALUES('hide', '1')".exec()?
+        assert body_to(one)? == "" && body_to(two)? == "120.000 ₫"
+        let id: i64 = sql"SELECT id FROM pushes WHERE endpoint = ${one}".scalar<i64>()?
+        save_push(phone(one, "0"))?
+        save_push(phone(two, "1"))?
+        assert body_to(one)? == "120.000 ₫" && body_to(two)? == ""
+        assert sql"SELECT id FROM pushes WHERE endpoint = ${one}".scalar<i64>()? == id
+        drop_push(phone(one, ""))?
+        assert sql"SELECT count(*) FROM settings WHERE key LIKE 'hide:%'".scalar<i64>()? == 1
+        mark_sent(Sent { id: sql"SELECT id FROM pushes".scalar<i64>()?, gone: true })?
+        assert sql"SELECT count(*) FROM settings WHERE key LIKE 'hide:%'".scalar<i64>()? == 0
+    }
+}
+
+fn phone(endpoint: str, hidden: str) -> Push { Push { endpoint: endpoint.clone(), p256dh: "B".repeat(87), auth: "a".repeat(22), hidden: hidden.clone() } }
+
+fn body_to(endpoint: str) -> str needs { sql.Db } fails { sql.Error, Bad } {
+    for m in outbox("2026-03-14")?.mails { if m.endpoint == endpoint { return m.items[0].body.clone() } }
+    "không có"
+}
+
 fn titles(day: str) -> str needs { sql.Db } fails { sql.Error, Bad } {
     let out: str = ""
     for r in reminders(day)? { out.push("${r.title}|${r.body}|${r.page.split("/")[0]};") }

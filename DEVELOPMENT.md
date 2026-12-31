@@ -80,6 +80,12 @@ Trước khi cập nhật sổ đang dùng, tải một bản ở `/api/snapshot
 8. **Giữ cổng ở `127.0.0.1`**, cả `app` lẫn `ai`. Hai dịch vụ này tin tên người dùng do Tailscale gắn vào.
 9. **Khoá Claude chỉ nằm trong `.env.d/claude.key`** trên máy chủ. Không đưa vào git, vào chat hay xuống điện thoại.
 
+## Cài đặt nằm ở đâu
+
+- **Riêng từng máy** (`localStorage`, đọc bằng `pref` trong `web/app.js`): ví mặc định, ẩn số tiền, kiểu tổng quan, số dư cuối ngày, giao diện sáng tối, cách xem sổ, khoá app. Lựa chọn mới về hiển thị hay thói quen nhập cũng để ở đây.
+- **Chung cả sổ** (bảng `settings`): sự kiện đang du lịch (`travel`), khoá công khai của bộ gửi thông báo (`vapid`), và `hide:<mã máy>` để thông báo tới máy đang ẩn số tiền không hiện tiền.
+- Bản cũ cất `default_wallet:<email>`, `hide`, `overview`, `daily` trong `settings`. App không ghi vào đó nữa, chỉ đọc làm giá trị ban đầu cho máy chưa tự chọn.
+
 ## Đồng bộ hoạt động thế nào
 
 - `phone/phone.blood` biên dịch chính các file trong `src/` thành `core.wasm.gz` (khoảng 1,8 MB). Trình duyệt chạy lõi này trên trọn file SQLite giữ trong IndexedDB.

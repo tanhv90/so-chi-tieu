@@ -111,19 +111,21 @@ async function sync() {
   const t = today()
   const s = await api('/api/sync', 'POST', { today: t })
   Object.assign(S, s, { day: t, set: Object.fromEntries(s.settings.map(x => [x.key, x.value])) })
-  S.hide = S.set.hide === '1'
+  S.hide = pref('hide') === '1'
   if (ui.wallet && !wal(ui.wallet)) ui.wallet = 0
 }
 const cat = id => S.categories.find(c => c.id === id) || { id: 0, name: 'Không rõ', icon: 'package', color: '#6d7785', flow: -1, kind: 'expense', special: '' }
 const wal = id => S.wallets.find(w => w.id === id)
 const special = key => S.categories.find(c => c.special === key)
 const active = () => S.wallets.filter(w => !w.archived)
-/** Mỗi người có ví mặc định riêng, cất trong sổ nên đổi máy vẫn còn. */
-const usualKey = () => `default_wallet:${S.me}`
+/** Lựa chọn riêng của máy này, không đồng bộ: `default_wallet`, `hide`, `overview`, `daily`.
+ *  Bản app trước cất chúng trong sổ (`shared` là tên ở đó). Máy chưa chọn lại thì dùng tiếp giá trị cũ ấy; không còn nơi nào ghi vào đó nữa. */
+const pref = (key, shared = key) => localStorage[key] ?? S.set[shared] ?? ''
+const usualId = () => Number(pref('default_wallet', `default_wallet:${S.me}`))
 /** Ví điền sẵn khi nhập: ví đang lọc ở tab Sổ, rồi tới ví mặc định, rồi ví tạo đầu tiên. Có `unit` thì chỉ lấy ví loại tiền đó. */
 const usualWallet = unit => {
   const ok = active().filter(w => !unit || w.unit === unit), by = id => ok.find(w => w.id === id)
-  return (ui.tab === 'book' && by(ui.wallet)) || by(Number(S.set[usualKey()])) || ok[0]
+  return (ui.tab === 'book' && by(ui.wallet)) || by(usualId()) || ok[0]
 }
 const total = () => active().filter(w => w.include_total).reduce((n, w) => n + w.value, 0)
 const unitOf = id => wal(id)?.unit || 'VND'
@@ -607,7 +609,7 @@ function byDay(rows, ending, u) {
     const net = ts.reduce((n, t) => n + flow(t, u), 0), bal = run
     run -= net
     const g = gap(today(), d)
-    return h`<div class="card" id="d${d}"><div class="day"><b>${day(d).getDate()}</b><div>${g === 0 ? 'Hôm nay' : g === -1 ? 'Hôm qua' : WD[day(d).getDay()]}<br><span class="mute">tháng ${day(d).getMonth() + 1}, ${day(d).getFullYear()}</span></div><div><strong>${signed(net, u)}</strong>${ending != null && S.set.daily === '1' && h`<br><span class="mute">Còn ${money(bal, u)}</span>`}</div></div>${ts.map(t => txRow(t))}</div>`
+    return h`<div class="card" id="d${d}"><div class="day"><b>${day(d).getDate()}</b><div>${g === 0 ? 'Hôm nay' : g === -1 ? 'Hôm qua' : WD[day(d).getDay()]}<br><span class="mute">tháng ${day(d).getMonth() + 1}, ${day(d).getFullYear()}</span></div><div><strong>${signed(net, u)}</strong>${ending != null && pref('daily') === '1' && h`<br><span class="mute">Còn ${money(bal, u)}</span>`}</div></div>${ts.map(t => txRow(t))}</div>`
   })
 }
 const walletRow = (w, tail) => h`<button class="row" data-a="pick" data-v="${w.id}">${dot(w)}<span class="m"><p>${w.name}</p><p class="mute">${w.locked > 0 ? `Dùng được ${money(w.balance - w.locked, w.unit)}` : money(w.balance, w.unit)}</p></span>${tail}</button>`
@@ -723,7 +725,7 @@ tabs.home = {
   },
   on: {
     ...noticeOn,
-    hide: async () => { await setting('hide', S.hide ? '' : '1'); await refresh() },
+    hide: () => { localStorage.hide = S.hide ? '' : '1'; pushHide().catch(e => console.warn(e.message)); return refresh() },
     wallet: id => { ui.wallet = Number(id); ui.off = 0; return go('book') },
     trend: k => { ui.trend = k; return drawTab() },
     top: k => { ui.top = k; return drawTab() },
@@ -739,7 +741,7 @@ tabs.book = {
   async load() {
     const r = this.r = ui.off === FUTURE ? { from: plus(today(), 1), to: '2199-12-31', label: 'Tương lai' } : range(ui.mode, ui.off)
     // Số dư đầu, số dư cuối phải cộng cả sổ mới ra, nên chỉ hỏi khi Cài đặt bảo hiện.
-    const plain = S.set.overview !== 'balance' && S.set.daily !== '1'
+    const plain = pref('overview') !== 'balance' && pref('daily') !== '1'
     ;[this.rows, this.rep] = await Promise.all([list(r.from, r.to, ui.wallet), report(r.from, r.to, ui.wallet, plain)])
   },
   body() {
@@ -751,7 +753,7 @@ tabs.book = {
       <div style="text-align:center;padding:0 16px 8px"><button class="pill" data-a="wallet">${w ? dot(w, 'sm') : icon('wallet')}${w ? w.name : 'Tổng các ví'}${icon('chevron-down')}</button></div>
       <div class="tabs">${offs.map(o => h`<button data-a="off" data-v="${o}" aria-pressed="${o === ui.off}">${range(ui.mode, o).label}</button>`)}<button data-a="off" data-v="1" aria-pressed="${ui.off === FUTURE}">Tương lai</button></div></div>
       ${w?.locked > 0 && savedCard(w)}
-      <div class="split"><div><div class="sum">${S.set.overview === 'balance' ? h`<div><span class="mute">Số dư đầu</span><span>${money(rep.opening, u)}</span></div><div><span class="mute">Số dư cuối</span><span>${money(rep.ending, u)}</span></div>` : h`<div><span class="mute">Tiền vào</span><span class="blue">${money(f.inflow, u)}</span></div><div><span class="mute">Tiền ra</span><span class="red">${money(f.outflow, u)}</span></div>`}
+      <div class="split"><div><div class="sum">${pref('overview') === 'balance' ? h`<div><span class="mute">Số dư đầu</span><span>${money(rep.opening, u)}</span></div><div><span class="mute">Số dư cuối</span><span>${money(rep.ending, u)}</span></div>` : h`<div><span class="mute">Tiền vào</span><span class="blue">${money(f.inflow, u)}</span></div><div><span class="mute">Tiền ra</span><span class="red">${money(f.outflow, u)}</span></div>`}
         <div class="net">${signed(f.inflow - f.outflow, u)}</div>
         <div class="acts">${ui.off !== FUTURE && h`<button class="link" data-a="report">Xem báo cáo kỳ này</button>`}${month && !pc() && h`<button class="link" data-a="cal">${ui.cal ? 'Ẩn lịch' : 'Hiện lịch'}</button>`}</div></div>
       ${month && (ui.cal || pc()) && this.calendar()}</div><div>
@@ -1766,14 +1768,22 @@ async function pushOn() {
   if (await Notification.requestPermission() !== 'granted') throw new Error('Bạn chưa cho phép thông báo. Mở cài đặt trang trong Chrome để bật lại')
   const reg = await navigator.serviceWorker.ready
   const s = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(S.set.vapid) }).catch(() => { throw new Error('Không đăng ký được thông báo, hãy thử lại khi có mạng') })
-  await api('/api/push', 'POST', subBody(s))
+  await sendSub(s)
+}
+/** Thông báo soạn ở máy chủ, nên máy chủ cần biết máy này có đang ẩn số tiền không. `push_hidden` là điều đã báo lần trước. */
+const sendSub = async s => { const hidden = S.hide ? '1' : '0'; await api('/api/push', 'POST', { ...subBody(s), hidden }); localStorage.push_hidden = hidden }
+/** Đổi lúc mất mạng thì chưa báo được; có mạng lại hoặc mở app lần sau sẽ báo. */
+async function pushHide() {
+  if (localStorage.push_hidden === (S.hide ? '1' : '0')) return
+  const s = await mySub()
+  if (s) await sendSub(s)
 }
 /** Khoá trên máy chủ đổi (khôi phục sang máy khác) thì đăng ký lại, không cần người dùng làm gì. */
 async function pushCheck() {
   const s = await mySub()
   if (!s || !S.set.vapid || Notification.permission !== 'granted') return
   const cur = new Uint8Array(s.options.applicationServerKey), want = keyBytes(S.set.vapid)
-  if (cur.length === want.length && cur.every((x, i) => x === want[i])) return
+  if (cur.length === want.length && cur.every((x, i) => x === want[i])) return pushHide()
   await s.unsubscribe(); await pushOn()
 }
 
@@ -1934,26 +1944,26 @@ function searchPage() {
 // ---------- Cài đặt ----------
 function settingsPage() {
   let sub = null, version = ''
-  const chosen = () => active().find(w => w.id === Number(S.set[usualKey()])), usual = () => chosen() || active()[0]
+  const chosen = () => active().find(w => w.id === usualId()), usual = () => chosen() || active()[0]
   const pushText = () => !canPush ? 'Trình duyệt này không nhận được thông báo' : Notification.permission === 'denied' ? 'Đang bị chặn trong cài đặt trang của Chrome' : !S.set.vapid ? 'Bộ gửi thông báo trên máy chủ chưa chạy' : sub ? 'Đang bật. Từ 8 giờ đến 21 giờ, điện thoại báo khi có khoản tới hạn hoặc ngân sách sắp hết' : 'Bật để điện thoại báo khi nợ, hoá đơn, thẻ tín dụng, sổ tiết kiệm tới hạn hoặc ngân sách sắp hết, kể cả khi đóng app'
   const keepText = () => local.on ? local.queue.length ? `${local.queue.length} khoản chờ gửi` : local.at ? `Đã gửi hết, lúc ${when(local.at)}` : 'Ghi được cả khi mất mạng' : canKeep ? 'Đang tải sổ về máy để dùng khi mất mạng' : 'Trình duyệt này cần có mạng để dùng sổ'
   const page = {
     title: 'Cài đặt',
     async load() { sub = await mySub(); version = 'caches' in window ? (await caches.keys()).filter(k => k.startsWith('app-')).at(-1)?.slice(4, 10) || '' : '' },
     body: () => h`<div class="cap"><h2>Máy này</h2></div><div class="card"><button class="f" data-a="net">${icon(local.online ? 'cloud-upload' : 'wifi-off')}<span class="m">Đồng bộ<small>${keepText()}</small></span>${icon('chevron-right')}</button><div class="f">${icon('bell-ring')}<label for="push">Thông báo nhắc hẹn<small>${pushText()}</small></label><input type="checkbox" name="push" id="push" ${sub ? 'checked' : ''} ${canPush && S.set.vapid ? '' : 'disabled'}></div>${sub && h`<button class="f" data-a="try">${icon('bell')}<span class="m">Gửi thử một thông báo<small>Tới trong khoảng một phút; đóng app lại để thử</small></span></button>`}<button class="f" data-a="lock" ${Lock.can ? '' : 'disabled'}>${icon('lock')}<span class="m">Khoá app<small>${!Lock.can ? 'Trình duyệt này không đặt khoá được' : Lock.read() ? `Đang bật, mở bằng ${Lock.read().finger ? 'vân tay hoặc mã' : 'mã 4 số'}` : 'Đang tắt. Bật để phải nhập mã hoặc chạm vân tay mới xem được sổ'}</small></span>${icon('chevron-right')}</button></div>
-      ${active().length > 0 && h`<div class="cap"><h2>Nhập giao dịch</h2></div><div class="card"><button class="f" data-a="usual">${dot(usual())}<span class="m">Ví mặc định<small>${usual().name}${chosen() ? '' : ', vì là ví tạo đầu tiên'}. Tự điền khi thêm giao dịch, kể cả bằng giọng nói</small></span>${icon('chevron-right')}</button></div>`}
-      <div class="cap"><h2>Hiển thị</h2></div><div class="card">${selectField('moon', 'theme', 'Giao diện', localStorage.theme || '', { '': 'Theo thiết bị', light: 'Sáng', dark: 'Tối' })}${selectField('scale', 'overview', 'Tổng quan trong sổ', S.set.overview || '', { '': 'Tiền vào / tiền ra', balance: 'Số dư đầu / số dư cuối' })}${checkField('daily', 'Hiện số dư cuối mỗi ngày', S.set.daily === '1')}</div>
+      ${active().length > 0 && h`<div class="cap"><h2>Nhập giao dịch trên máy này</h2></div><div class="card"><button class="f" data-a="usual">${dot(usual())}<span class="m">Ví mặc định<small>${usual().name}${chosen() ? '' : ', vì là ví tạo đầu tiên'}. Tự điền khi thêm giao dịch, kể cả bằng giọng nói</small></span>${icon('chevron-right')}</button></div>`}
+      <div class="cap"><h2>Hiển thị trên máy này</h2></div><div class="card">${selectField('moon', 'theme', 'Giao diện', localStorage.theme || '', { '': 'Theo thiết bị', light: 'Sáng', dark: 'Tối' })}${selectField('scale', 'overview', 'Tổng quan trong sổ', pref('overview'), { '': 'Tiền vào / tiền ra', balance: 'Số dư đầu / số dư cuối' })}${checkField('daily', 'Hiện số dư cuối mỗi ngày', pref('daily') === '1')}</div>
       <div class="cap"><h2>Người dùng</h2></div><div class="card">${S.members.map(m => h`<div class="f">${icon('user')}<span class="m">${m.name}${m.email === S.me && ' (bạn)'}<small>${m.email}</small></span></div>`)}${S.me === 'local' && h`<div class="f">${icon('laptop')}<span class="m">Đang mở trên máy chủ<small>${S.members.length ? 'Khoản ghi ở đây mang tên Máy chủ này' : 'Chưa thêm ai vào sổ, xem GUIDE.md'}</small></span></div>`}</div>
       <div class="cap"><h2>Sao lưu</h2></div><div class="card"><div class="f">${icon('cloud-upload')}<span class="m ${backupLate() && 'red'}">${!S.backup.on ? 'Chưa bật sao lưu tự động' : backupLate() || `Lần gần nhất: ${when(S.backup.at * 1000)}`}<small>${S.backup.error || (S.backup.on ? 'Mỗi đêm một bản, mã hoá trước khi gửi lên R2' : 'Cách bật có trong GUIDE.md')}</small></span></div><a class="f" href="/api/snapshot" download="so-chi-tieu-${today()}.db" style="color:inherit;text-decoration:none">${icon('file-down')}<span class="m">Tải cả sổ về máy<small>File không mã hoá, hãy cất nơi riêng tư</small></span></a></div>
       <div class="cap"><h2>Dữ liệu</h2></div><div class="card pad"><button class="btn bad" data-a="wipe">Xoá toàn bộ dữ liệu</button></div>${version && h`<p class="mute" style="text-align:center;padding:4px 16px 12px">Bản app ${version}</p>`}`,
     input: {
       push: async i => { i.disabled = true; try { if (i.checked) await pushOn(); else { await api('/api/push/drop', 'POST', { endpoint: sub.endpoint }); await sub.unsubscribe() } } finally { await paint(page) } },
       theme: i => { localStorage.theme = i.value; document.documentElement.dataset.theme = i.value },
-      overview: async i => { await setting('overview', i.value); await refresh() },
-      daily: async i => { await setting('daily', i.checked ? '1' : ''); await refresh() },
+      overview: i => { localStorage.overview = i.value; return refresh() },
+      daily: i => { localStorage.daily = i.checked ? '1' : ''; return refresh() },
     },
     on: {
-      usual: () => pickWallet(async id => { await setting(usualKey(), String(id)); await refresh(); toast(`Ví mặc định: ${wal(id).name}`) }),
+      usual: () => pickWallet(async id => { localStorage.default_wallet = id; await refresh(); toast(`Ví mặc định trên máy này: ${wal(id).name}`) }),
       lock: () => lockPage(),
       try: async () => { await api('/api/push/test', 'POST', { endpoint: sub.endpoint }); toast('Đã hẹn gửi, đóng app để thử') },
       async wipe() {
@@ -1996,7 +2006,7 @@ function lockPage() {
 /** Xoá trắng cần có mạng: xoá ở máy chủ trước, rồi mới bỏ bản trong máy và tải lại bản mới. */
 async function wipeAll(key) {
   await api('/api/data', 'DELETE', { key })
-  clearTimeout(snapTimer); localStorage.removeItem('snapshot'); localStorage.removeItem(BOOK_VIEW)
+  clearTimeout(snapTimer); for (const k of ['snapshot', BOOK_VIEW, 'default_wallet']) localStorage.removeItem(k)
   if (local.on) { await Store.lock('sync', () => Store.lock('ledger', Store.wipe)); Object.assign(local, { on: false, image: null, queue: [] }) }
   ui.tab = 'home'; ui.wallet = 0
   await back(stack.length)
@@ -2113,7 +2123,7 @@ document.addEventListener('visibilitychange', () => {
   if (local.online) quiet(); else reconnect()
 })
 const quiet = () => { if (!document.hidden && canKeep) exchange().catch(e => console.warn(e.message)) }
-addEventListener('online', () => { drawNet(); reconnect() })
+addEventListener('online', () => { drawNet(); reconnect(); pushHide().catch(e => console.warn(e.message)) })
 // Rời trang thì bỏ lượt gửi đang chờ, để cửa sổ mở sau không phải đợi.
 addEventListener('pagehide', () => Store.halt())
 addEventListener('offline', () => { local.online = false; drawNet() })

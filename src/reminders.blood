@@ -3,7 +3,11 @@
 namespace ledger
 
 @derive(std.Json, sql.Row)
-pub struct Push { pub endpoint: str, pub p256dh: str = "", pub auth: str = "" }
+pub struct Push {
+    pub endpoint: str, pub p256dh: str = "", pub auth: str = "",
+    /// `1` là máy này đang ẩn số tiền, `0` là đang hiện. Rỗng là bản app cũ, còn dùng lựa chọn chung `hide` trong sổ.
+    pub hidden: str = "",
+}
 
 @derive(std.Json)
 pub struct Reminder { pub key: str, pub title: str, pub body: str, pub page: str }
@@ -31,11 +35,26 @@ pub fn push_host_ok(endpoint: str) -> bool {
 pub fn save_push(p: Push) needs { sql.Db } fails { sql.Error, Bad } {
     if !push_host_ok(p.endpoint) { fail Bad { msg: "Trình duyệt này dùng dịch vụ thông báo chưa được hỗ trợ" } }
     if p.p256dh.len() < 80 || p.p256dh.len() > 100 || p.auth.len() < 16 || p.auth.len() > 40 { fail Bad { msg: "Đăng ký thông báo không hợp lệ" } }
+    // Báo lại cùng một địa chỉ thì giữ mã cũ, kẻo các lời nhắc đã gửi bị gửi thêm lần nữa.
+    let old: i64 = sql"SELECT coalesce(max(id), 0) FROM pushes WHERE endpoint = ${p.endpoint}".scalar<i64>()?
+    let id: i64 = if old == 0 { new_id()? } else { old }
     let _ = sql"DELETE FROM pushes WHERE endpoint = ${p.endpoint}".exec()?
-    let _ = sql"INSERT INTO pushes(id, who, endpoint, p256dh, auth, created) VALUES(${new_id()?}, (SELECT actor FROM ctx), ${p.endpoint}, ${p.p256dh}, ${p.auth}, (SELECT at FROM ctx))".exec()?
+    let _ = sql"INSERT INTO pushes(id, who, endpoint, p256dh, auth, created) VALUES($id, (SELECT actor FROM ctx), ${p.endpoint}, ${p.p256dh}, ${p.auth}, (SELECT at FROM ctx))".exec()?
+    let key: str = hide_key(id)
+    let _ = sql"DELETE FROM settings WHERE key = $key".exec()?
+    if p.hidden == "0" || p.hidden == "1" { let _ = sql"INSERT INTO settings(key, value) VALUES($key, ${p.hidden})".exec()? }
+}
+
+/// Lựa chọn ẩn số tiền của một máy đã bật nhắc, cất trong `settings`.
+priv fn hide_key(push: i64) -> str { "hide:${std.text.show(push)}" }
+
+priv fn hides(push: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let key: str = hide_key(push)
+    sql"SELECT coalesce((SELECT value FROM settings WHERE key = $key), (SELECT value FROM settings WHERE key = 'hide'), '') = '1'".scalar<i64>()? > 0
 }
 
 pub fn drop_push(p: Push) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM settings WHERE key IN (SELECT 'hide:' || id FROM pushes WHERE endpoint = ${p.endpoint})".exec()?
     let _ = sql"DELETE FROM pushes WHERE endpoint = ${p.endpoint}".exec()?
 }
 
@@ -103,9 +122,9 @@ priv fn card_owed(id: i64, due: str, today: str) -> i64 needs { sql.Db } fails {
     sql"SELECT 0 - w.opening - coalesce((SELECT sum(t.amount * c.flow) FROM transactions t JOIN categories c ON c.id = t.category_id WHERE t.wallet_id = w.id AND t.date <= $today AND (t.date <= $cut OR c.flow > 0)), 0) FROM wallets w WHERE w.id = $id".scalar<i64>()?
 }
 
-pub fn reminders(today: str) -> Vec<Reminder> needs { sql.Db } fails { sql.Error, Bad } {
+/// `hidden` thì bỏ số tiền khỏi nội dung.
+pub fn reminders(today: str, hidden: bool = false) -> Vec<Reminder> needs { sql.Db } fails { sql.Error, Bad } {
     let out: Vec<Reminder> = []
-    let hidden: bool = sql"SELECT count(*) FROM settings WHERE key = 'hide' AND value = '1'".scalar<i64>()? > 0
     for d in debts()? {
         if d.due == "" || d.paid >= d.amount { continue }
         let at: str = stage(d.due, d.remind, today)?
@@ -155,8 +174,10 @@ pub fn outbox(today: str) -> Outbox needs { sql.Db } fails { sql.Error, Bad } {
     let subs: Vec<PushRow> = sql"SELECT id, endpoint, p256dh, auth, test AS is_test FROM pushes".query_as<PushRow>()?
     let mails: Vec<Mail> = []
     if subs.len() == 0 { return Outbox { key, mails } }
-    let all: Vec<Reminder> = reminders(today)?
+    let shown: Vec<Reminder> = reminders(today)?
+    let masked: Vec<Reminder> = reminders(today, true)?
     for s in subs {
+        let all: Vec<Reminder> = if hides(s.id)? { masked.clone() } else { shown.clone() }
         let items: Vec<Reminder> = []
         if s.is_test { items.push(Reminder { key: "test", title: "Nhắc hẹn đã bật", body: "Máy này sẽ báo khi có khoản tới hạn hoặc ngân sách sắp hết.", page: "" }) }
         for r in all {
@@ -174,6 +195,8 @@ pub fn mark_sent(s: Sent) needs { sql.Db } fails { sql.Error } {
     if s.gone {
         let _ = sql"DELETE FROM pushes WHERE id = ${s.id}".exec()?
         let _ = sql"DELETE FROM pushed WHERE push_id = ${s.id}".exec()?
+        let key: str = hide_key(s.id)
+        let _ = sql"DELETE FROM settings WHERE key = $key".exec()?
         return
     }
     for k in s.keys {
