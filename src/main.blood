@@ -113,6 +113,11 @@ fn answer(req: http.Request, web: str, wipe_key: str, by: Caller) -> http.Respon
             let head: str = std.json.encode(Head { schema: LATEST, rev, me: by.who.clone(), members: by.members.clone(), backup: by.backup.clone() })
             http.Response.bytes(200, pack_pages(head, image, p.pages)).with_content_type("application/octet-stream")
         },
+        // Quên mã khoá app: chỉ kiểm khoá, không đụng tới sổ.
+        50u32 => {
+            check_wipe(decode<Wipe>(c)?.key, wipe_key)?
+            http.Response.json(200, Done { id: 0 })
+        },
         _ => {
             if c.route == 20u32 {
                 let given: str = if c.body == "" { "" } else { decode<Wipe>(c)?.key }

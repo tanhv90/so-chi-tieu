@@ -147,7 +147,7 @@ priv fn settled(c: Call, op: Op) -> bool needs { sql.Db } fails { sql.Error, Bad
 
 /// Những việc phải làm ở máy chủ, không xếp hàng được.
 priv fn queueable(route: u32) -> bool {
-    match route { 0u32 | 20u32 | 41u32 | 42u32 | 43u32 | 44u32 | 45u32 | 47u32 | 48u32 => false, _ => true }
+    match route { 0u32 | 20u32 | 41u32 | 42u32 | 43u32 | 44u32 | 45u32 | 47u32 | 48u32 | 50u32 => false, _ => true }
 }
 
 priv fn begin_late(op: Op, device: str, who: str, at: i64) needs { sql.Db } fails { sql.Error } {

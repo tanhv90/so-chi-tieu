@@ -35,9 +35,9 @@ pub fn identify(login: str, forwarded: bool, host: str, members: [Member]) -> Op
     if !forwarded && (name == "localhost" || name == "127.0.0.1") { .Some("local") } else { .None }
 }
 
-/// Xoá trắng sổ phải kèm khoá đặt ở `WIPE_KEY` trên máy chủ. Chưa đặt khoá thì không ai xoá được.
+/// Xoá trắng sổ, hoặc đặt lại mã khoá app khi quên, phải kèm khoá đặt ở `WIPE_KEY` trên máy chủ. Chưa đặt thì không ai làm được.
 pub fn check_wipe(given: str, key: str) fails { Bad } {
-    if key.trim() == "" { fail Bad { msg: "Máy chủ chưa đặt khoá xoá (WIPE_KEY), nên chưa xoá được" } }
+    if key.trim() == "" { fail Bad { msg: "Máy chủ chưa đặt khoá này (WIPE_KEY)" } }
     if key.trim().len() < 8 { fail Bad { msg: "WIPE_KEY trên máy chủ ngắn quá, cần ít nhất 8 ký tự" } }
-    if given.trim() != key.trim() { fail Bad { msg: "Sai khoá xoá, chưa xoá gì" } }
+    if given.trim() != key.trim() { fail Bad { msg: "Sai khoá, chưa có gì thay đổi" } }
 }

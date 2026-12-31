@@ -179,6 +179,7 @@ Các biến trong `.env`:
 | `MEMBERS` | Khi dùng từ điện thoại | Ai được vào sổ: `email=Tên`, cách nhau bằng dấu phẩy |
 | `APP_PORT` | Không | Cổng của app, mặc định 3000 |
 | `AI_PORT` | Không | Cổng của phần tách câu nói, mặc định 3001 |
+| `WIPE_KEY` | Khi xoá sổ hoặc quên mã khoá app | Khoá từ 8 ký tự trở lên |
 | `COMPOSE_PROFILES` | Khi sao lưu | Đặt `backup` để bật sao lưu |
 | `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | Khi sao lưu | Nơi chứa bản sao lưu trên Cloudflare R2 |
 | `BACKUP_PASSWORD` | Khi sao lưu | Mật khẩu mã hoá bản sao lưu |
@@ -196,6 +197,7 @@ docker compose logs --tail 30 app
 - Sổ nằm trong volume Docker `so-chi-tieu_data`, còn nguyên khi tắt hay build lại. **`docker compose down -v` xoá luôn dữ liệu.**
 - **Luôn giữ cổng ở `127.0.0.1` như trong `compose.yaml`.** App tin tên người dùng do Tailscale gắn vào, nên mở cổng ra mạng, hoặc đặt sau một proxy khác, thì ai cũng tự khai tên được. Vì vậy cũng đừng dùng `tailscale funnel`.
 - Ai dùng được máy chủ thì mở được sổ qua `localhost` mà không cần đăng nhập.
+- **Khoá app:** Tài khoản → Cài đặt → Khoá app, đặt mã 4 số và bật thêm vân tay nếu máy có. Mỗi máy đặt riêng. Khoá chỉ che màn hình khi người khác cầm máy; ai mở địa chỉ sổ bằng trình duyệt khác trên cùng máy thì vẫn xem được, nên hãy giữ cả khoá màn hình của máy. Quên mã thì bấm **Quên mã?** rồi nhập `WIPE_KEY` (cách đặt ở mục cuối); cần có mạng, sổ không mất gì.
 - File sổ và bản sổ trên điện thoại không được mã hoá riêng. Bản sao lưu lên R2 thì có.
 - Những gì gửi ra ngoài: tải bảng giá công khai của Vietcombank và PNJ; thông báo nhắc hẹn đi qua dịch vụ của trình duyệt, đã mã hoá; nếu bật giọng nói thì âm thanh đi qua Google, còn câu nói, tên ví và tên nhóm đi tới Claude; ảnh bạn chọn để nhập cũng đi tới Claude.
 

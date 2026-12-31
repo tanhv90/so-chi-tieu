@@ -26,7 +26,7 @@ Cách cài và dùng app: [README.md](README.md), [GUIDE.md](GUIDE.md).
 | `prices/` | Lấy tỷ giá Vietcombank (cả bảng; loại chưa có ví chỉ giữ giá mới nhất) và giá vàng PNJ, 3 giờ một lần |
 | `bank-logos/` | Gom logo ngân hàng thành `web/bank-logos.js`. Logo là nhãn hiệu của từng ngân hàng nên file này không nằm trong git; cách tạo ghi ở đầu `build.py`. Thiếu nó thì app ẩn phần chọn logo |
 | `backup/` | Bộ sao lưu và khôi phục bằng restic |
-| `web/` | HTML, CSS, JavaScript thuần. `store.js` giữ sổ và hàng chờ trong máy, `quick-entry.js` nhập bằng giọng nói và từ ảnh, `sw.js` chạy nền |
+| `web/` | HTML, CSS, JavaScript thuần. `store.js` giữ sổ và hàng chờ trong máy, `quick-entry.js` nhập bằng giọng nói và từ ảnh, `lock.js` khoá app bằng mã hoặc vân tay (chỉ che màn hình, đặt riêng từng máy trong `localStorage`), `sw.js` chạy nền |
 
 Số tiền là số nguyên của đơn vị nhỏ nhất: đồng, cent, 1/1000 chỉ. Loại tiền không có số lẻ như JPY, KRW thì đơn vị nhỏ nhất là 1 yên, 1 won. Giá là số đồng của 1 USD, 1 chỉ, hoặc 100 JPY, 1000 IDR với đồng tiền nhỏ, theo giá mua vào.
 

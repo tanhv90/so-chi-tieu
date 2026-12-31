@@ -235,7 +235,7 @@ function read(path) {
 /** Số nguyên trong khoảng 2^40..2^52: vừa là mã thao tác, vừa là hạt giống sinh mã cho các dòng mới. */
 const newOp = () => { const [a, b] = crypto.getRandomValues(new Uint32Array(2)); return (a % 1048320 + 256) * 4294967296 + b }
 
-const DIRECT = /^\/api\/(data|push|ops|pull|export|snapshot)/
+const DIRECT = /^\/api\/(data|unlock|push|ops|pull|export|snapshot)/
 async function api(path, method = 'GET', body) {
   if (turning && method !== 'GET') await turning
   if (!local.on || DIRECT.test(path)) {
@@ -580,7 +580,8 @@ function sheet(content, on = {}) {
       else if (e.target === d) { d.close(); ok('') }
     }
     d.oncancel = () => ok('')
-    d.showModal()
+    // Đang khoá thì chờ mở khoá, kẻo hộp này nằm đè lên màn khoá.
+    if (Lock.locked) Lock.free().then(() => d.showModal()); else d.showModal()
   })
 }
 const ask = async (title, text, label) =>
@@ -1939,7 +1940,7 @@ function settingsPage() {
   const page = {
     title: 'Cài đặt',
     async load() { sub = await mySub(); version = 'caches' in window ? (await caches.keys()).filter(k => k.startsWith('app-')).at(-1)?.slice(4, 10) || '' : '' },
-    body: () => h`<div class="cap"><h2>Máy này</h2></div><div class="card"><button class="f" data-a="net">${icon(local.online ? 'cloud-upload' : 'wifi-off')}<span class="m">Đồng bộ<small>${keepText()}</small></span>${icon('chevron-right')}</button><div class="f">${icon('bell-ring')}<label for="push">Thông báo nhắc hẹn<small>${pushText()}</small></label><input type="checkbox" name="push" id="push" ${sub ? 'checked' : ''} ${canPush && S.set.vapid ? '' : 'disabled'}></div>${sub && h`<button class="f" data-a="try">${icon('bell')}<span class="m">Gửi thử một thông báo<small>Tới trong khoảng một phút; đóng app lại để thử</small></span></button>`}</div>
+    body: () => h`<div class="cap"><h2>Máy này</h2></div><div class="card"><button class="f" data-a="net">${icon(local.online ? 'cloud-upload' : 'wifi-off')}<span class="m">Đồng bộ<small>${keepText()}</small></span>${icon('chevron-right')}</button><div class="f">${icon('bell-ring')}<label for="push">Thông báo nhắc hẹn<small>${pushText()}</small></label><input type="checkbox" name="push" id="push" ${sub ? 'checked' : ''} ${canPush && S.set.vapid ? '' : 'disabled'}></div>${sub && h`<button class="f" data-a="try">${icon('bell')}<span class="m">Gửi thử một thông báo<small>Tới trong khoảng một phút; đóng app lại để thử</small></span></button>`}<button class="f" data-a="lock" ${Lock.can ? '' : 'disabled'}>${icon('lock')}<span class="m">Khoá app<small>${!Lock.can ? 'Trình duyệt này không đặt khoá được' : Lock.read() ? `Đang bật, mở bằng ${Lock.read().finger ? 'vân tay hoặc mã' : 'mã 4 số'}` : 'Đang tắt. Bật để phải nhập mã hoặc chạm vân tay mới xem được sổ'}</small></span>${icon('chevron-right')}</button></div>
       ${active().length > 0 && h`<div class="cap"><h2>Nhập giao dịch</h2></div><div class="card"><button class="f" data-a="usual">${dot(usual())}<span class="m">Ví mặc định<small>${usual().name}${chosen() ? '' : ', vì là ví tạo đầu tiên'}. Tự điền khi thêm giao dịch, kể cả bằng giọng nói</small></span>${icon('chevron-right')}</button></div>`}
       <div class="cap"><h2>Hiển thị</h2></div><div class="card">${selectField('moon', 'theme', 'Giao diện', localStorage.theme || '', { '': 'Theo thiết bị', light: 'Sáng', dark: 'Tối' })}${selectField('scale', 'overview', 'Tổng quan trong sổ', S.set.overview || '', { '': 'Tiền vào / tiền ra', balance: 'Số dư đầu / số dư cuối' })}${checkField('daily', 'Hiện số dư cuối mỗi ngày', S.set.daily === '1')}</div>
       <div class="cap"><h2>Người dùng</h2></div><div class="card">${S.members.map(m => h`<div class="f">${icon('user')}<span class="m">${m.name}${m.email === S.me && ' (bạn)'}<small>${m.email}</small></span></div>`)}${S.me === 'local' && h`<div class="f">${icon('laptop')}<span class="m">Đang mở trên máy chủ<small>${S.members.length ? 'Khoản ghi ở đây mang tên Máy chủ này' : 'Chưa thêm ai vào sổ, xem GUIDE.md'}</small></span></div>`}</div>
@@ -1953,6 +1954,7 @@ function settingsPage() {
     },
     on: {
       usual: () => pickWallet(async id => { await setting(usualKey(), String(id)); await refresh(); toast(`Ví mặc định: ${wal(id).name}`) }),
+      lock: () => lockPage(),
       try: async () => { await api('/api/push/test', 'POST', { endpoint: sub.endpoint }); toast('Đã hẹn gửi, đóng app để thử') },
       async wipe() {
         const r = await sheet(h`<h2>Xoá toàn bộ dữ liệu?</h2><p class="mute">Sổ là của chung: ví, giao dịch, ngân sách, nhóm tự tạo và lịch sử của cả hai người đều mất. Hãy tải cả sổ về máy trước nếu cần giữ lại.</p><div class="f">${icon('shield')}<label><small>Khoá xoá, đặt ở WIPE_KEY trên máy chủ</small><input id="wipe-key" type="password" autocomplete="off"></label></div><button class="btn" data-a="yes" style="background:#c62f36">Xoá tất cả</button><button class="btn soft" data-a="no">Huỷ</button>`)
@@ -1963,6 +1965,30 @@ function settingsPage() {
         await wipeAll(key)
       },
     },
+  }
+  return open(page)
+}
+
+/** Khoá app của riêng máy này. Phần khoá nằm ở lock.js. */
+function lockPage() {
+  let finger = false
+  const again = () => Promise.all(stack.filter(p => !p.form).map(paint))
+  const page = {
+    title: 'Khoá app',
+    async load() { finger = await Lock.canFinger() },
+    body() {
+      const l = Lock.read()
+      return h`<div class="card"><div class="f">${icon('lock')}<label for="lock-on">Khoá app trên máy này<small>Mỗi máy đặt riêng, không ảnh hưởng máy khác</small></label><input type="checkbox" name="lock" id="lock-on" ${l ? 'checked' : ''}></div></div>
+      ${l && h`<div class="cap"><h2>Cách mở</h2></div><div class="card"><div class="f">${icon('fingerprint')}<label for="finger">Mở bằng vân tay<small>${finger || l.finger ? 'Hoặc cách mở khoá khác của máy. Không nhận thì nhập mã' : 'Máy hoặc trình duyệt này không hỗ trợ'}</small></label><input type="checkbox" name="finger" id="finger" ${l.finger ? 'checked' : ''} ${finger || l.finger ? '' : 'disabled'}></div><button class="f" data-a="change">${icon('pencil')}<span class="m">Đổi mã<small>Mã 4 số</small></span>${icon('chevron-right')}</button></div>
+      <div class="cap"><h2>Khi nào hỏi lại</h2></div><div class="card">${selectField('clock', 'wait', 'Rời app quá', String(l.wait), { 0: 'Hỏi ngay', 1: '1 phút', 5: '5 phút', 15: '15 phút' })}</div>`}
+      <p class="mute" style="padding:2px 18px">${l && `Mở app lên là hỏi. App đang mở mà để yên ${Math.max(l.wait, 5)} phút cũng tự khoá. `}Khoá chỉ che sổ khi người khác cầm máy này, không mã hoá dữ liệu. Quên mã thì dùng vân tay, hoặc khoá đặt ở WIPE_KEY trên máy chủ. Khoản ghi khi mất mạng vẫn tự gửi, dù app đang khoá.</p>`
+    },
+    input: {
+      lock: async i => { try { if (i.checked ? await Lock.turnOn() : await Lock.turnOff()) toast(Lock.read() ? 'Đã bật khoá app' : 'Đã tắt khoá app') } finally { await again() } },
+      finger: async i => { i.disabled = true; try { if (i.checked) await Lock.addFinger(); else Lock.dropFinger() } finally { await again() } },
+      wait: i => { Lock.setWait(Number(i.value)); return again() },
+    },
+    on: { change: async () => { if (await Lock.change()) toast('Đã đổi mã') } },
   }
   return open(page)
 }

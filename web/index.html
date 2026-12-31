@@ -9,6 +9,7 @@
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/logo.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/app.css">
+<script src="/lock.js"></script>
 <script>document.documentElement.dataset.theme = localStorage.theme || ''</script>
 <script>
 // Điện thoại luôn dùng bố cục một cột. Chrome Android ở chế độ "Trang web cho máy tính" bỏ qua thẻ viewport
@@ -34,6 +35,8 @@ setTimeout(() => lost('Mở lâu hơn bình thường, đang ở bước ' + (wi
 </script>
 </head>
 <body>
+<dialog id="lock" tabindex="-1" aria-label="Khoá app"></dialog>
+<script>Lock.start()</script>
 <div id="app">
   <main id="tab"><div id="boot" class="empty"><p>Đang mở sổ…</p></div></main>
   <button id="net" hidden></button>

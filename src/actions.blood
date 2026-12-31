@@ -88,7 +88,8 @@ POST /api/push/test
 GET /api/push/due
 POST /api/push/sent
 POST /api/push/key
-POST /api/schedules/{id}/skip"#
+POST /api/schedules/{id}/skip
+POST /api/unlock"#
 
 /// Tìm route cho `method` và `path` (có thể kèm query). Chỉ dùng cho thao tác gửi từ điện thoại.
 pub fn find_call(method: str, path: str, body: str) -> Call fails { Bad } {
