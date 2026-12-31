@@ -49,7 +49,8 @@ backup() {
   restic unlock > /dev/null || return 1   # chỉ gỡ khoá cũ của lần chạy bị ngắt giữa chừng
   (cd "$work" && restic backup --quiet --host so-chi-tieu "$FILE") || return 1
   restic forget --quiet --host so-chi-tieu --group-by host --keep-daily 30 --keep-monthly 12 --prune || return 1
-  restic check --quiet || return 1
+  # Tải lại và kiểm tra cả nội dung, không chỉ mục lục: sổ nhỏ, và R2 không tính tiền tải về.
+  restic check --quiet --read-data || return 1
   rm -f "$work/$FILE"
 }
 

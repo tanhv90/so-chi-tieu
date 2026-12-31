@@ -55,7 +55,7 @@ Mọi người trong sổ xem và sửa được tất cả, không có ví riê
 1. Trong Cloudflare, mở **R2 object storage**, tạo một bucket riêng cho sổ, để private.
 2. Trang Overview → **Account Details** → **API Tokens** → **Manage** → **Create Account API token**. Chọn quyền **Object Read & Write**, giới hạn vào đúng bucket vừa tạo.
 3. Chép Access Key ID và Secret Access Key ngay, vì Secret chỉ hiện một lần. Địa chỉ S3 có dạng `https://<ACCOUNT_ID>.r2.cloudflarestorage.com`, phần đầu là Account ID.
-4. Mở `.env`, điền 4 dòng `R2_…`, tự đặt `BACKUP_PASSWORD` thật dài, rồi bỏ dấu `#` trước `COMPOSE_PROFILES=backup`. **Cất mật khẩu này thêm ở nơi khác**: mất nó là không mở lại được bản sao lưu.
+4. Mở `.env`, điền 4 dòng `R2_…`, đặt `BACKUP_PASSWORD` thật dài (chạy `openssl rand -hex 24` để tạo), rồi bỏ dấu `#` trước `COMPOSE_PROFILES=backup`. **Cất mật khẩu này thêm ở nơi khác**: mất nó là không mở lại được bản sao lưu.
 5. Bật và thử ngay một bản:
 
    ```bash
@@ -66,7 +66,7 @@ Mọi người trong sổ xem và sửa được tất cả, không có ví riê
    docker compose run --rm backup now
    ```
 
-Từ đó mỗi ngày có một bản sau 2 giờ sáng; máy tắt lúc đó thì làm bù khi bật lại. Giữ 30 bản ngày và 12 bản tháng. Quá 2 ngày không sao lưu được, app hiện cảnh báo ở Tổng quan.
+Từ đó mỗi ngày có một bản sau 2 giờ sáng; máy tắt lúc đó thì làm bù khi bật lại. Giữ 30 bản ngày và 12 bản tháng. Mỗi lần đều tải lại để kiểm tra bản sao lưu không hỏng. Quá 2 ngày không sao lưu được, app hiện cảnh báo ở Tổng quan.
 
 ## 4. Khôi phục
 
@@ -91,6 +91,8 @@ docker compose start app
 ```
 
 Sổ đang dùng được cất vào thư mục `before-restore-…` trong volume, không bị xoá.
+
+**Máy cũ hỏng, chuyển sang máy mới:** cần 4 giá trị `R2_…` và `BACKUP_PASSWORD` cũ. Cài lại theo mục 1, điền `.env` như cũ nhưng để nguyên dấu `#` trước `COMPOSE_PROFILES`, chạy `docker compose up -d` một lần để tạo sổ trống, rồi làm ba lệnh khôi phục ở trên. Đúng sổ rồi mới bỏ dấu `#` để bật sao lưu lại. Bản sao lưu chỉ có sổ; khoá Claude và `.env` phải đặt lại, điện thoại phải bật lại thông báo.
 
 ## 5. Ngoại tệ, vàng, sổ tiết kiệm
 
