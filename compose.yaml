@@ -7,6 +7,7 @@ services:
     ports: ["127.0.0.1:${APP_PORT:-3000}:3000"]
     environment:
       MEMBERS: ${MEMBERS:-}
+      WIPE_KEY: ${WIPE_KEY:-}
     volumes: ["data:/data", "status:/backup:ro"]
     restart: unless-stopped
   prices:

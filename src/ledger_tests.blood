@@ -254,6 +254,15 @@ test "chỉ thành viên hoặc chính máy chủ được vào" {
     assert try { let _ = read_members("an@example.com")?; false } catch { Bad { .. } => true }
 }
 
+fn wipe_refused(given: str, key: str) -> bool { try { check_wipe(given, key)?; false } catch { Bad { .. } => true } }
+
+test "xoá trắng cần đúng khoá đặt trên máy chủ" {
+    assert !wipe_refused(" mat-khau-xoa ", "mat-khau-xoa")
+    assert wipe_refused("mat-khau-sai", "mat-khau-xoa") && wipe_refused("", "mat-khau-xoa")
+    // Chưa đặt khoá hoặc khoá quá ngắn thì không ai xoá được, kể cả khi nhập trùng.
+    assert wipe_refused("", "") && wipe_refused("  ", "  ") && wipe_refused("1234567", "1234567")
+}
+
 fn foreign(name: str, unit: str) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
     save_wallet(Wallet { name: name.clone(), icon: "coins", color: "#d99a00", unit: unit.clone() })?
 }

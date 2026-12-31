@@ -1908,8 +1908,12 @@ function settingsPage() {
       usual: () => pickWallet(async id => { await setting(usualKey(), String(id)); await refresh(); toast(`Ví mặc định: ${wal(id).name}`) }),
       try: async () => { await api('/api/push/test', 'POST', { endpoint: sub.endpoint }); toast('Đã hẹn gửi, đóng app để thử') },
       async wipe() {
-        if (!await ask('Xoá toàn bộ dữ liệu?', 'Sổ là của chung: ví, giao dịch, ngân sách, nhóm tự tạo và lịch sử của cả hai người đều mất. Hãy tải cả sổ về máy trước nếu cần giữ lại.', 'Xoá tất cả')) return
-        await wipeAll()
+        const r = await sheet(h`<h2>Xoá toàn bộ dữ liệu?</h2><p class="mute">Sổ là của chung: ví, giao dịch, ngân sách, nhóm tự tạo và lịch sử của cả hai người đều mất. Hãy tải cả sổ về máy trước nếu cần giữ lại.</p><div class="f">${icon('shield')}<label><small>Khoá xoá, đặt ở WIPE_KEY trên máy chủ</small><input id="wipe-key" type="password" autocomplete="off"></label></div><button class="btn" data-a="yes" style="background:#c62f36">Xoá tất cả</button><button class="btn soft" data-a="no">Huỷ</button>`)
+        const key = $('#wipe-key').value.trim()
+        $('#sheet').innerHTML = ''
+        if (r !== 'yes') return
+        if (!key) throw new Error('Chưa nhập khoá xoá')
+        await wipeAll(key)
       },
     },
   }
@@ -1917,8 +1921,8 @@ function settingsPage() {
 }
 
 /** Xoá trắng cần có mạng: xoá ở máy chủ trước, rồi mới bỏ bản trong máy và tải lại bản mới. */
-async function wipeAll() {
-  await api('/api/data', 'DELETE')
+async function wipeAll(key) {
+  await api('/api/data', 'DELETE', { key })
   clearTimeout(snapTimer); localStorage.removeItem('snapshot')
   if (local.on) { await Store.lock('sync', () => Store.lock('ledger', Store.wipe)); Object.assign(local, { on: false, image: null, queue: [] }) }
   ui.tab = 'home'; ui.wallet = 0

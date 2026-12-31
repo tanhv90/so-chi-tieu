@@ -58,7 +58,10 @@ fn change_in_tx(c: Call, who: str, at: i64) -> i64 needs { sql.Db } fails { sql.
     })?
 }
 
-fn answer(req: http.Request, web: str, by: Caller) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock } fails { sql.Error, Bad } {
+@derive(std.Json)
+priv struct Wipe { key: str = "" }
+
+fn answer(req: http.Request, web: str, wipe_key: str, by: Caller) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock } fails { sql.Error, Bad } {
     let c: Call = call_of(req)
     let now: i64 = std.sys.Clock.wall().ns / 1_000_000
     if read(c)? is .Some(text) { return json_text(text.clone()) }
@@ -111,6 +114,10 @@ fn answer(req: http.Request, web: str, by: Caller) -> http.Response needs { sql.
             http.Response.bytes(200, pack_pages(head, image, p.pages)).with_content_type("application/octet-stream")
         },
         _ => {
+            if c.route == 20u32 {
+                let given: str = if c.body == "" { "" } else { decode<Wipe>(c)?.key }
+                check_wipe(given, wipe_key)?
+            }
             let id: i64 = change_in_tx(c, by.who, now)?
             if c.route == 20u32 { init_db()? }
             http.Response.json(200, Done { id })
@@ -118,7 +125,7 @@ fn answer(req: http.Request, web: str, by: Caller) -> http.Response needs { sql.
     }
 }
 
-pub layer Ledger(move web: str, move members: Vec<Member>, move backup: str): http.App needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub layer Ledger(move web: str, move members: Vec<Member>, move backup: str, move wipe_key: str): http.App needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let i: u32 = 0u32
         for line in ROUTES.lines() {
@@ -141,7 +148,7 @@ pub layer Ledger(move web: str, move members: Vec<Member>, move backup: str): ht
             let name: str = if login == "" { "Thiết bị này" } else { "Tài khoản $login" }
             return http.Response.error_json(403, "not_member", "$name chưa được thêm vào sổ")
         }
-        try { answer(req, web, Caller { who, members: members.clone(), backup: read_backup(backup) })? } catch {
+        try { answer(req, web, wipe_key, Caller { who, members: members.clone(), backup: read_backup(backup) })? } catch {
             Bad { msg } => http.Response.error_json(400, "bad_input", msg),
             err => {
                 std.sys.Stdio.eprintln("lỗi: ${std.text.show(err)}")
@@ -156,6 +163,7 @@ pub fn main() -> u8 {
         let db: str = std.sys.Env.var("DB_PATH") ?? "so-chi-tieu.db"
         let web: str = std.sys.Env.var("WEB_DIR") ?? "web"
         let backup: str = std.sys.Env.var("BACKUP_STATUS") ?? "backup/status"
+        let wipe_key: str = std.sys.Env.var("WIPE_KEY") ?? ""
         let members: Vec<Member> = read_members(std.sys.Env.var("MEMBERS") ?? "") catch {
             Bad { msg } => { std.sys.Stdio.eprintln("lỗi: $msg"); return 1u8 },
         }
@@ -171,7 +179,7 @@ pub fn main() -> u8 {
                     std.sys.Stdio.eprintln("Đã chụp sổ cũ vào $copy trước khi nâng cấp")
                 }
                 init_db()?
-                provide { Ledger(web, members, backup) } {
+                provide { Ledger(web, members, backup, wipe_key) } {
                     let listener = http.listen_on(addr, 3000)?
                     defer { std.sys.Net.close(move listener) ?? () }
                     let signals = std.sys.Signals.open([.Int, .Term])?

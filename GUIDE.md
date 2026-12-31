@@ -111,7 +111,7 @@ docker compose logs --tail 8 prices
 - Cứ dùng như thường. Dải ở cuối màn hình cho biết còn bao nhiêu khoản chờ gửi; có mạng và Tailscale đang bật thì app tự gửi.
 - Muốn chắc trước khi đổi hay xoá máy: mở Cài đặt → Đồng bộ, xem đã hết khoản chờ chưa. Xoá dữ liệu trang trong Chrome sẽ mất các khoản chưa gửi.
 - Hai máy ghi đụng nhau thì app để lời nhắn ở Tổng quan. Bản cũ và khoản đã xoá lấy lại được ở Tài khoản → Lịch sử thay đổi.
-- Xoá toàn bộ dữ liệu, xuất CSV và bật nhắc cần có mạng.
+- Xoá toàn bộ dữ liệu (cần khoá, xem mục cuối), xuất CSV và bật nhắc cần có mạng.
 
 ## 7. Nhắc hẹn
 
@@ -225,4 +225,12 @@ Dừng app, vẫn giữ sổ:
 docker compose down
 ```
 
-Xoá dữ liệu mẫu hoặc làm lại từ đầu: Tài khoản → Cài đặt → **Xoá toàn bộ dữ liệu**.
+Xoá dữ liệu mẫu hoặc làm lại từ đầu:
+
+1. Mở `.env`, đặt `WIPE_KEY` thành một khoá từ 8 ký tự trở lên. Khoá có dấu `$` hoặc `#` thì đặt trong dấu nháy đơn. Để trống thì không ai xoá được.
+2. Nạp lại:
+
+   ```bash
+   docker compose up -d app
+   ```
+3. Trong app: Tài khoản → Cài đặt → **Xoá toàn bộ dữ liệu**, nhập khoá đó.
