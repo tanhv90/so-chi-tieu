@@ -24,6 +24,7 @@ Cách cài và dùng app: [README.md](README.md), [GUIDE.md](GUIDE.md).
 | `notifier/` | Gửi thông báo tới điện thoại mỗi phút một lượt, không dùng thư viện ngoài |
 | `ai/` | Tách câu nói, ảnh hoá đơn thành từng khoản bằng Claude |
 | `prices/` | Lấy tỷ giá Vietcombank (cả bảng; loại chưa có ví chỉ giữ giá mới nhất) và giá vàng PNJ, 3 giờ một lần |
+| `bank-logos/` | Gom logo ngân hàng thành `web/bank-logos.js`. Logo là nhãn hiệu của từng ngân hàng nên file này không nằm trong git; cách tạo ghi ở đầu `build.py`. Thiếu nó thì app ẩn phần chọn logo |
 | `backup/` | Bộ sao lưu và khôi phục bằng restic |
 | `web/` | HTML, CSS, JavaScript thuần. `store.js` giữ sổ và hàng chờ trong máy, `quick-entry.js` nhập bằng giọng nói và từ ảnh, `sw.js` chạy nền |
 

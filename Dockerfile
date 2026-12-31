@@ -23,6 +23,8 @@ COPY --from=phone /core.wasm.gz /web/
 COPY src/currencies.blood /tmp/
 # Giao diện dùng chung danh sách ngoại tệ với lõi.
 RUN { echo 'const CURRENCIES = `'; grep -E '^[A-Z]{3}\|' /tmp/currencies.blood; echo '`'; } > /web/currencies.js && grep -q '^USD|' /web/currencies.js
+# Logo ngân hàng không nằm trong git (xem bank-logos/build.py); thiếu thì app ẩn phần chọn logo.
+RUN [ -s /web/bank-logos.js ] || echo 'const BANK_LOGOS = []' > /web/bank-logos.js
 # Mã bản tính từ nội dung, để điện thoại chỉ tải lại khi app thật sự đổi.
 RUN sed -i "s/__VERSION__/$(cat /web/* | sha256sum | cut -c1-12)/" /web/sw.js
 

@@ -2,7 +2,7 @@
 /* Bộ chạy nền: giữ sẵn app để mở khi mất mạng, gửi hàng chờ khi có mạng lại, hiện thông báo. */
 const CACHE = 'app-__VERSION__'
 importScripts('/store.js')
-const FILES = ['/', '/currencies.js', '/app.js', '/app.css', '/store.js', '/quick-entry.js', '/icons.svg', '/logo.svg', '/icon-192.png', '/icon-512.png', '/badge.png', '/manifest.webmanifest', '/core.wasm.gz']
+const FILES = ['/', '/currencies.js', '/bank-logos.js', '/app.js', '/app.css', '/store.js', '/quick-entry.js', '/icons.svg', '/logo.svg', '/icon-192.png', '/icon-512.png', '/badge.png', '/manifest.webmanifest', '/core.wasm.gz']
 
 addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))).then(() => skipWaiting()))

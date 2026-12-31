@@ -9,7 +9,11 @@ const put = v => v instanceof Raw ? v.s : Array.isArray(v) ? v.map(put).join('')
 /** Chuỗi HTML tự thoát ký tự; chỉ giá trị tạo bởi chính `h` mới được chèn nguyên. */
 const h = (parts, ...vals) => new Raw(parts.reduce((out, p, i) => out + put(vals[i - 1]) + p))
 const icon = name => h`<svg class="i" aria-hidden="true"><use href="/icons.svg#${name}"/></svg>`
-const dot = (o, cls = '') => h`<span class="dot ${cls}" style="background:${/^#[0-9a-f]{6}$/i.test(o.color) ? o.color : '#6d7785'}">${icon(o.icon)}</span>`
+/** Logo ngân hàng: biểu tượng ví có dạng `bank-vcb`. Máy không có bộ logo thì hiện hình ngân hàng chung. */
+const LOGOS = new Map(BANK_LOGOS.map(([code, , , , src]) => [`bank-${code}`, src]))
+const isBank = name => /^bank-/.test(name)
+const mark = name => LOGOS.has(name) ? h`<img src="${LOGOS.get(name)}" alt="">` : icon(isBank(name) ? 'landmark' : name)
+const dot = (o, cls = '') => h`<span class="dot ${cls}" style="background:${/^#[0-9a-f]{6}$/i.test(o.color) ? o.color : '#6d7785'}">${mark(o.icon)}</span>`
 
 const nf = new Intl.NumberFormat('vi-VN')
 const num = n => nf.format(n)
@@ -1062,9 +1066,34 @@ function walletList() {
 const COLORS = ['#2db84d', '#2a9d8f', '#1f9bb5', '#3f8fd6', '#4666c9', '#7a5bd0', '#d6478c', '#e04848', '#e8743b', '#d99a00', '#8d5a3b', '#5c7a99']
 const WALLET_ICONS = 'wallet banknote credit-card landmark piggy-bank coins briefcase smartphone house car plane gift star umbrella heart graduation-cap store tree-pine'.split(' ')
 const CAT_ICONS = 'utensils coffee beer pizza cake apple shopping-basket shopping-bag shirt sofa bus car bike train-front fuel wrench house building-2 zap droplet wifi smartphone receipt heart-pulse pill hospital dumbbell gamepad-2 clapperboard music headphones camera book graduation-cap school baby dog cat paw-print flower-2 plane tent mountain sun gift party-popper shield landmark banknote coins briefcase trophy percent tag laptop hammer scissors star package'.split(' ')
-const look = (m, icons) => h`<div class="card"><p class="mute" style="padding-top:12px">Màu</p><div class="icons colors">${COLORS.map(c => h`<button data-a="color" data-v="${c}" style="--c:${c}" aria-label="Màu ${c}" aria-pressed="${c === m.color}">${c === m.color && icon('check')}</button>`)}</div><p class="mute">Biểu tượng</p><div class="icons" style="--c:${m.color}">${icons.map(i => h`<button data-a="icon" data-v="${i}" aria-label="${i}" aria-pressed="${i === m.icon}">${icon(i)}</button>`)}</div></div>`
+const look = (m, icons, more = '') => h`<div class="card"><p class="mute" style="padding-top:12px">Màu</p><div class="icons colors">${COLORS.map(c => h`<button data-a="color" data-v="${c}" style="--c:${c}" aria-label="Màu ${c}" aria-pressed="${c === m.color}">${c === m.color && icon('check')}</button>`)}</div><p class="mute">Biểu tượng</p><div class="icons" style="--c:${m.color}">${icons.map(i => h`<button data-a="icon" data-v="${i}" aria-label="${bankName(i) || i}" aria-pressed="${i === m.icon}">${mark(i)}</button>`)}</div>${more}</div>`
 const lookOn = (m, page) => ({ color: c => { m.color = c; page().again() }, icon: i => { m.icon = i; page().again() } })
 const selectField = (ic, name, label, cur, opts) => h`<div class="f">${icon(ic)}<label><small>${label}</small><select name="${name}" id="${name}">${Object.entries(opts).map(([k, v]) => h`<option value="${k}" ${k === cur ? 'selected' : ''}>${v}</option>`)}</select></label></div>`
+
+const bankName = i => BANK_LOGOS.find(([code]) => `bank-${code}` === i)?.[1]
+/** Ngân hàng được nhắc trong tên ví: "VCB lương", "Thẻ ACB". */
+const banksIn = name => {
+  const words = fold(name).split(/[^a-z0-9]+/).filter(Boolean)
+  return BANK_LOGOS.filter(([code, , brand]) => [code, ...brand.split(' ')].some(k => k && words.some(w => k.length > 2 ? w.startsWith(k) : w === k))).map(([code]) => `bank-${code}`)
+}
+function pickBank(name, done) {
+  let q = ''
+  const near = new Set(banksIn(name)), codes = [...near, ...LOGOS.keys()].filter((x, i, xs) => xs.indexOf(x) === i)
+  const card = xs => h`<div class="card">${xs.map(i => h`<button class="row" data-a="bank" data-v="${i}">${dot({ icon: i, color: '#ffffff' })}<span class="m"><p>${bankName(i)}</p></span></button>`)}</div>`
+  const rows = () => {
+    const f = fold(q.trim())
+    if (!f) return near.size ? h`${card([...near])}<div class="cap"><h2>Tất cả</h2></div>${card(codes.filter(i => !near.has(i)))}` : card(codes)
+    const hits = BANK_LOGOS.filter(([code, full, brand, other]) => fold(`${code} ${full} ${brand} ${other}`).includes(f)).map(([code]) => `bank-${code}`)
+    return hits.length ? card(hits) : empty('search', 'Không có ngân hàng nào khớp')
+  }
+  const page = {
+    title: 'Chọn logo', close: true,
+    body: () => h`<div class="search">${icon('search')}<input name="q" id="q" value="${q}" placeholder="Tìm ngân hàng, ví điện tử" aria-label="Tìm ngân hàng, ví điện tử" autocomplete="off"></div><div id="hits">${rows()}</div>`,
+    input: { q: i => { q = i.value; $('#hits', page.el).innerHTML = rows() } },
+    on: { bank: async i => { await back(); await done(i) } },
+  }
+  return open(page)
+}
 
 function walletForm(w) {
   const m = { id: 0, name: '', icon: 'wallet', color: COLORS[0], kind: 'basic', opening: 0, include_total: true, archived: false, goal_amount: 0, goal_date: '', credit_limit: 0, due_day: 0, unit: 'VND', opening_cost: 0, ...w }
@@ -1073,12 +1102,12 @@ function walletForm(w) {
     body: () => h`<div class="card">${m.id ? '' : pickField('unit', 'coins', 'Loại tiền', unitName(m.unit))}${m.id || m.unit !== 'VND' ? '' : selectField('layers', 'kind', 'Loại ví', m.kind, { basic: 'Ví cơ bản', goal: 'Ví tiết kiệm', credit: 'Thẻ tín dụng' })}<div class="f">${dot(m)}<label><small>Tên ví</small><input name="name" id="name" value="${m.name}" autocomplete="off" placeholder="Ví dụ: Tiền mặt"></label></div>${amountField(m.opening, m.kind === 'credit' ? 'Dư nợ ban đầu (số âm nếu đang nợ)' : m.unit === 'VND' ? 'Số dư ban đầu' : 'Đang có sẵn', { name: 'opening', neg: m.unit === 'VND', unit: m.unit })}${m.unit !== 'VND' && amountField(m.opening_cost, `Đã mua hết bao nhiêu${priceOf(m.unit) ? ' (bỏ trống thì lấy giá hôm nay)' : ', tính bằng đồng'}`, { name: 'opening_cost' })}${m.unit !== 'VND' && !priceOf(m.unit) && h`<p class="mute" style="padding:8px 0 12px">App chưa có giá của loại tiền này. Lưu ví xong, bạn mở ví rồi nhập giá, khi đó ví mới được cộng vào tổng.</p>`}</div>
       ${m.kind === 'goal' && h`<div class="card">${amountField(m.goal_amount, 'Mục tiêu', { name: 'goal_amount' })}${textField('calendar', 'goal_date', 'Ngày kết thúc (không bắt buộc)', m.goal_date, 'date')}</div>`}
       ${m.kind === 'credit' && h`<div class="card">${amountField(m.credit_limit, 'Hạn mức tín dụng', { name: 'credit_limit' })}${textField('calendar', 'due_day', 'Ngày phải trả hằng tháng (1–31), để được nhắc', m.due_day || '', 'number', '')}</div>`}
-      <div class="card">${checkField('include_total', 'Tính vào tổng', m.include_total, 'Cộng ví này vào tổng số dư và báo cáo chung')}${m.id > 0 && checkField('archived', 'Lưu trữ ví', m.archived, 'Ẩn ví nhưng giữ lại giao dịch')}</div>${look(m, WALLET_ICONS)}
+      <div class="card">${checkField('include_total', 'Tính vào tổng', m.include_total, 'Cộng ví này vào tổng số dư và báo cáo chung')}${m.id > 0 && checkField('archived', 'Lưu trữ ví', m.archived, 'Ẩn ví nhưng giữ lại giao dịch')}</div>${look(m, [...new Set([m.icon, ...banksIn(m.name)].filter(i => LOGOS.has(i))), ...WALLET_ICONS], LOGOS.size > 0 && h`<button class="btn soft" style="margin:0 0 14px" data-a="bank">Chọn logo ngân hàng, ví điện tử</button>`)}
       ${m.id > 0 && h`<div class="card pad"><button class="btn soft" data-a="adjust">Điều chỉnh số dư</button><button class="btn bad" data-a="del">Xoá ví</button></div>`}`,
     foot: () => saveBtn(),
     on: {
       unit: () => pickUnit(u => { if (u === m.unit) return; m.unit = u; m.kind = 'basic'; m.opening = m.opening_cost = 0; if (u !== 'VND' && m.icon === 'wallet') m.icon = 'coins'; return page.again() }),
-      ...lookOn(m, () => page), adjust: () => adjustForm(m.id),
+      ...lookOn(m, () => page), bank: () => pickBank(m.name, i => { m.icon = i; return page.again() }), adjust: () => adjustForm(m.id),
       save: () => {
         if (m.id && m.archived && active().length === 1 && active()[0].id === m.id) throw new Error('Cần giữ ít nhất một ví đang dùng')
         return commit('/api/wallets', 'POST', { ...m, balance: 0 }, 'Đã lưu ví')
@@ -1306,7 +1335,7 @@ const readRate = i => Math.round(Number(i.value.replace(',', '.').replace(/[^\d.
 function depositForm(init = {}) {
   const banks = active().filter(w => w.kind === 'basic' && !isGold(w.unit))
   if (!banks.length) return toast('Hãy tạo ví ngân hàng trước')
-  const m = { id: 0, wallet_id: (banks.find(w => w.icon === 'landmark') || banks[0]).id, name: 'Sổ tiết kiệm', principal: 0, rate: 0, early_rate: 10, start_date: today(), term: 6, term_unit: 'month', payout: 'end', on_end: 'close', note: '', past: true, ...init }
+  const m = { id: 0, wallet_id: (banks.find(w => w.icon === 'landmark' || isBank(w.icon)) || banks[0]).id, name: 'Sổ tiết kiệm', principal: 0, rate: 0, early_rate: 10, start_date: today(), term: 6, term_unit: 'month', payout: 'end', on_end: 'close', note: '', past: true, ...init }
   const was = init.id ? init.principal : 0
   /** Ngày gửi và kỳ hạn chỉ đổi được khi sổ chưa nhận lãi, vì lãi đã ghi tính theo kỳ cũ. */
   const loose = !m.id || !m.paid && !m.step && !m.earned

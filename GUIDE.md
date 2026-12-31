@@ -95,6 +95,7 @@ Sổ đang dùng được cất vào thư mục `before-restore-…` trong volum
 ## 5. Ngoại tệ, vàng, sổ tiết kiệm
 
 - **Xem chung một chỗ:** bấm **Tổng tài sản, xem chi tiết** ở Tổng quan. Vòng tròn chia theo tỷ lệ bốn loại: tiền mặt và ví, sổ tiết kiệm, ngoại tệ, vàng. Bấm một loại để xem các ví bên trong. Thẻ tín dụng nằm ngoài vòng tròn nhưng vẫn được trừ vào tổng.
+- **Logo ngân hàng:** sửa ví → **Chọn logo ngân hàng, ví điện tử**. Phần này chỉ hiện khi máy chủ đã có bộ logo, xem `bank-logos/build.py`.
 - **Ngoại tệ, vàng:** Tài khoản → Ví của tôi → tạo ví, chọn Loại tiền. Đang có sẵn thì nhập số lượng và tổng tiền đã mua. Mua bán về sau dùng **Chuyển tiền** giữa ví đồng và ví đó.
 - **Sổ tiết kiệm:** bấm vào ví ngân hàng → **Mở sổ**. Số dư ví phải gồm cả khoản đang gửi; app tách riêng phần dùng được. Nhập nhầm thì mở sổ, bấm bút chì để sửa; ngày gửi và kỳ hạn sửa được khi sổ chưa nhận lãi.
 - **Giá:** app tự lấy giá mua vào: ngoại tệ từ Vietcombank (20 loại, như USD, EUR, JPY, CNY, KRW, THB), vàng từ PNJ. Loại tiền khác, như TWD hay LAK, thì tạo ví rồi bấm vào ví để nhập giá tay; chưa có giá thì ví chưa được cộng vào tổng. Đồng tiền nhỏ có giá tính cho 100 hoặc 1000 đơn vị, ví dụ 100 JPY. Tiệm bạn bán giá khác thì sửa ở Tài khoản → Tỷ giá và giá vàng; giá nhập tay không bị ghi đè.

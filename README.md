@@ -51,6 +51,7 @@ Dùng từ điện thoại qua Tailscale: xem [GUIDE.md](GUIDE.md#1-điện-tho�
 ```
 src/          Máy chủ và nghiệp vụ, viết bằng Blood: ví, giao dịch, báo cáo, đồng bộ
 phone/        Biên dịch src/ sang WebAssembly để app chạy khi mất mạng
+bank-logos/   Tạo bộ logo ngân hàng (logo không kèm trong repo)
 web/          Giao diện: HTML, CSS, JavaScript thuần
 ai/           Tách câu nói và ảnh thành từng khoản bằng Claude (Node)
 notifier/     Gửi thông báo tới điện thoại (Node)
@@ -68,4 +69,4 @@ Nên đọc trước: `src/actions.blood` (danh sách API), `src/schema.blood` (
 
 ## Giấy phép
 
-[MIT](LICENSE). Icon của [Lucide](https://lucide.dev), giấy phép ISC, xem [LICENSES/lucide.txt](LICENSES/lucide.txt).
+[MIT](LICENSE). Icon của [Lucide](https://lucide.dev), giấy phép ISC, xem [LICENSES/lucide.txt](LICENSES/lucide.txt). Logo ngân hàng là nhãn hiệu của từng ngân hàng, không kèm theo mã nguồn; muốn có thì tự tạo theo [bank-logos/build.py](bank-logos/build.py).
