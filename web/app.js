@@ -72,6 +72,8 @@ const nice = s => {
   const g = gap(today(), s)
   return g === 0 ? 'Hôm nay' : g === -1 ? 'Hôm qua' : g === 1 ? 'Ngày mai' : `${WD[day(s).getDay()]}, ${dmy(s)}`
 }
+/** Ngày đầy đủ cho ô chọn ngày: "Hôm nay, 31/12/2026". */
+const longDay = s => { const n = nice(s); return n.includes('/') ? n : `${n}, ${dmy(s)}` }
 const fold = s => s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd')
 
 const MODES = { week: 'Tuần', month: 'Tháng', quarter: 'Quý', year: 'Năm' }
@@ -467,6 +469,7 @@ const depth = () => history.state?.depth || 0
 const below = () => ui.tab === 'home' ? 0 : 1
 /** Đóng `n` trang trên cùng, chờ trình duyệt lùi lịch sử xong. Số bước lùi tính từ lịch sử thật, nên lỡ lệch một lần thì lần sau tự khớp lại. */
 const back = (n = 1) => new Promise(ok => {
+  closeDate()
   const left = Math.max(0, stack.length - n), steps = depth() - left - below()
   const done = closing = () => { clearTimeout(timer); closing = null; while (stack.length > left) stack.pop().el.remove(); ok() }
   // Trình duyệt không báo đã lùi thì tự đóng, kẻo app đứng chờ mãi.
@@ -474,6 +477,7 @@ const back = (n = 1) => new Promise(ok => {
   if (steps > 0) history.go(-steps)
 })
 addEventListener('popstate', () => {
+  closeDate()
   while (stack.length && stack.length + below() > depth()) stack.pop().el.remove()
   if (below() > depth()) { ui.tab = 'home'; guard(drawTab) }
   if ($('#sheet').open) $('#sheet').close()
@@ -484,7 +488,7 @@ addEventListener('popstate', () => {
 $('#pages').addEventListener('click', e => { if (e.target.id === 'pages' && !closing && stack.length && !stack.at(-1).form) back() })
 document.addEventListener('keydown', e => {
   if (!pc() || closing || !stack.length || $('#sheet').open || e.isComposing) return
-  if (e.key === 'Escape') back()
+  if (e.key === 'Escape') calendar ? closeDate() : back()
   if (e.key === 'Enter' && e.target.matches('input:not([type=checkbox])')) $('footer [data-a=save]', stack.at(-1).el)?.click()
 })
 
@@ -503,6 +507,7 @@ async function paint(page) {
     return
   }
   const y = body.scrollTop
+  if (calendar && body.contains(calendar.box)) closeDate()
   body.innerHTML = html
   body.scrollTop = y
   $('header h1', page.el).textContent = page.title
@@ -537,6 +542,7 @@ function bind(el, page) {
 }
 const common = {
   back: () => back(),
+  date: (_, b) => openDate(b.closest('.date')),
   tx: id => openTx(Number(id)),
   wallets: () => walletList(),
   assets: () => assetsPage(),
@@ -878,6 +884,76 @@ const amountField = (n, label = 'Số tiền', opt = {}) => opt.unit && opt.unit
 const foreignField = (n, label, { unit: u, name = 'amount', neg, color = 'var(--ink)' }) => h`<div class="f amt" style="--c:${color}"><label><small>${label}</small><input name="${name}" id="${name}" type="text" inputmode="${neg ? 'text' : UNITS[u].dec ? 'decimal' : 'numeric'}" autocomplete="off" placeholder="0" data-unit="${u}" data-money="${neg ? 'neg' : ''}" value="${typed(n, u)}"><small class="hint">${hint(n, u)}</small></label>${isGold(u) ? h`<button class="link" data-a="tael" aria-label="Đổi giữa chỉ và lượng">${ui.tael ? 'lượng' : 'chỉ'}</button>` : h`<b class="mute">${u}</b>`}</div>`
 const pickField = (a, ic, label, value, none = '') => h`<button class="f" data-a="${a}">${ic instanceof Raw ? ic : icon(ic)}<span class="m"><small>${label}</small>${value ? value : h`<span class="none">${none}</span>`}</span>${icon('chevron-right')}</button>`
 const textField = (ic, name, label, value, type = 'text', extra = '') => h`<div class="f">${icon(ic)}<label><small>${label}</small><input name="${name}" id="${name}" type="${type}" value="${value}" autocomplete="off" ${extra}></label></div>`
+/** Ô ngày (`2026-12-31`) hay ô tháng (`2026-12`). Giá trị nằm ở ô ẩn, đổi thì ô ẩn báo `input` như mọi ô khác.
+ *  Không dùng ô ngày của trình duyệt: nó viết ngày theo ngôn ngữ máy và mỗi nơi một kiểu lịch. */
+const dateText = (v, kind) => !v ? h`<span class="none">${kind === 'month' ? 'Chọn tháng' : 'Chọn ngày'}</span>` : kind === 'month' ? monthText(v, true) : longDay(v)
+const dateField = (ic, name, label, value, { kind = 'date', required = false, max = '' } = {}) => h`<div class="date" data-kind="${kind}" data-max="${max}" data-required="${required ? 1 : ''}"><button class="f" data-a="date" aria-expanded="false">${icon(ic)}<span class="m"><small>${label}</small><span>${dateText(value, kind)}</span></span>${icon('chevron-down')}</button><input type="hidden" name="${name}" id="${name}" value="${value}"></div>`
+const monthField = (ic, name, label, value, opt) => dateField(ic, name, label, value, { ...opt, kind: 'month' })
+const [MIN_YEAR, MAX_YEAR] = [1971, 2199]
+/** Lịch đang mở, mỗi lúc chỉ một. Lịch bung ngay dưới ô: tháng, năm, ngày cùng một chỗ, bấm ngày là xong. */
+let calendar = null
+const closeDate = () => calendar?.close()
+function openDate(box) {
+  if (calendar?.box === box) return closeDate()
+  closeDate()
+  document.activeElement?.blur()
+  const input = $('input', box), field = $('.f', box), { kind, max, required } = box.dataset, months = kind === 'month'
+  let [y, m] = (input.value || max || today()).split('-').map(Number)
+  const el = document.createElement('div'), limit = months ? max.slice(0, 7) : max, over = v => !!limit && v > limit.slice(0, v.length)
+  const quick = [...(months ? [] : [[today(), 'Hôm nay'], [plus(today(), -1), 'Hôm qua']].filter(([d]) => !over(d))), ...(required ? [] : [['', 'Bỏ trống']])]
+  el.className = 'picker'
+  el.innerHTML = h`<div class="years">${quick.map(([v, label]) => h`<button class="pill" data-d="${v}">${label}</button>`)}<span></span><button class="ic" data-y="-1" aria-label="Năm trước">${icon('chevron-left')}</button><input inputmode="numeric" maxlength="4" autocomplete="off" aria-label="Năm" value="${y}"><button class="ic" data-y="1" aria-label="Năm sau">${icon('chevron-right')}</button></div><div class="grid"></div>`
+  const draw = () => {
+    const at = `${y}-${pad(m)}`, now = today()
+    $('[data-y="-1"]', el).disabled = y <= MIN_YEAR
+    $('[data-y="1"]', el).disabled = y >= MAX_YEAR || over(String(y + 1))
+    const pick = months ? input.value : at
+    const top = h`<div class="mon">${[...Array(12).keys()].map(i => { const v = `${y}-${pad(i + 1)}`; return h`<button data-m="${i + 1}" aria-label="Tháng ${i + 1}" aria-pressed="${v === pick}" class="${v === now.slice(0, 7) ? 'now' : ''}" ${over(v) ? 'disabled' : ''}>Th ${i + 1}</button>` })}</div>`
+    const count = new Date(y, m, 0).getDate(), lead = (new Date(y, m - 1, 1).getDay() + 6) % 7
+    $('.grid', el).innerHTML = h`${top}${!months && h`<div class="days">${['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'].map(x => h`<span>${x}</span>`)}${Array(lead).fill(h`<i></i>`)}${[...Array(count).keys()].map(i => { const v = `${at}-${pad(i + 1)}`; return h`<button data-d="${v}" aria-label="${longDay(v)}" aria-pressed="${v === input.value}" class="${v === now ? 'now' : ''}" ${over(v) ? 'disabled' : ''}>${i + 1}</button>` })}</div>`}`
+  }
+  const year = n => { y = Math.min(MAX_YEAR, Math.max(MIN_YEAR, n)); if (over(String(y))) y = Number(limit.slice(0, 4)); if (over(`${y}-${pad(m)}`)) m = Number(limit.slice(5, 7)) }
+  const choose = v => {
+    closeDate()
+    field.focus({ preventScroll: true })
+    if (v === input.value) return
+    input.value = v
+    $('.m span', field).innerHTML = put(dateText(v, kind))
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+  el.onclick = e => {
+    const b = e.target.closest('button')
+    if (!b || b.disabled) return
+    const { d, m: mon, y: step } = b.dataset
+    if (d != null) return choose(d)
+    if (step) { year(y + Number(step)); $('.years input', el).value = y; return draw() }
+    if (months) return choose(`${y}-${pad(mon)}`)
+    m = Number(mon); draw(); $(`[data-m="${m}"]`, el).focus({ preventScroll: true })
+  }
+  // Gõ thẳng năm cho ngày ở xa; đủ bốn số thì lịch đổi theo.
+  const typing = $('.years input', el)
+  typing.onfocus = () => typing.select()
+  typing.oninput = e => { e.stopPropagation(); typing.value = typing.value.replace(/\D/g, ''); if (typing.value.length === 4) { year(Number(typing.value)); draw() } }
+  typing.onchange = () => { typing.value = y }
+  el.onkeydown = e => {
+    if (e.key === 'Enter' && e.target === typing) { e.stopPropagation(); typing.blur() }
+    const step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 }[e.key], from = e.target.closest?.('.days button')?.dataset.d
+    if (!step || !from) return
+    e.preventDefault()
+    const to = plus(from, step), [ty, tm] = to.split('-').map(Number)
+    if (over(to) || ty < MIN_YEAR || ty > MAX_YEAR) return
+    if (ty !== y || tm !== m) { y = ty; m = tm; typing.value = y; draw() }
+    $(`.days [data-d="${to}"]`, el).focus()
+  }
+  // Nút lùi của Android đóng lịch trước, không đóng cả biểu mẫu đang nhập dở.
+  const watcher = 'CloseWatcher' in window ? new CloseWatcher() : null
+  calendar = { box, close() { calendar = null; watcher?.destroy(); el.remove(); field.setAttribute('aria-expanded', 'false') } }
+  if (watcher) watcher.onclose = () => { if (calendar?.box === box) closeDate() }
+  draw()
+  box.append(el)
+  field.setAttribute('aria-expanded', 'true')
+  box.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+}
 const checkField = (name, label, on, note = '') => h`<div class="f"><label for="${name}">${label}${note && h`<small>${note}</small>`}</label><input type="checkbox" name="${name}" id="${name}" ${on ? 'checked' : ''}></div>`
 const kField = (m, set) => (name, b) => { const i = $(`[name=${name}]`, b.closest('.f')), n = digits(`${i.value}000`, i.dataset.money === 'neg'); i.value = n ? num(n) : ''; set(n, name); i.focus() }
 /** Bàn phím số trên điện thoại không có dấu trừ, nên đổi dấu bằng nút. */
@@ -916,9 +992,9 @@ function openForm(init = {}, done) {
       return h`<div class="card">${amountField(m.amount, 'Số tiền', { unit: w?.unit, color: c ? c.flow < 0 ? 'var(--red)' : 'var(--blue)' : '' })}
         ${m.ref_id ? h`<div class="f">${dot(c)}<span class="m"><small>Nhóm</small>${c.name}</span></div>` : pickField('cat', c ? dot(c) : 'circle-plus', 'Nhóm', c?.name, 'Chọn nhóm')}
         ${debt && h`${personField(['debt', 'repay'].includes(c.special) ? 'Người cho vay' : 'Người vay', m)}${textField('phone', 'phone', 'Số điện thoại (không bắt buộc)', m.phone, 'tel')}`}
-        ${textField('message-square-text', 'note', 'Ghi chú', m.note)}${textField('calendar', 'date', 'Ngày', m.date, 'date', 'required')}${pickField('wallet', w ? dot(w) : 'wallet', 'Ví', w?.name, 'Chọn ví')}</div>
+        ${textField('message-square-text', 'note', 'Ghi chú', m.note)}${dateField('calendar', 'date', 'Ngày', m.date, { required: true })}${pickField('wallet', w ? dot(w) : 'wallet', 'Ví', w?.name, 'Chọn ví')}</div>
         ${canRepeat() && h`<div class="card">${checkField('repeats', 'Lặp lại hằng tháng', m.repeats, 'Tới ngày này tháng sau, app hiện lại để bạn chọn lưu hay bỏ qua')}</div>`}
-        ${['debt', 'loan'].includes(c?.special) && h`<div class="card">${textField('calendar-days', 'due', 'Hẹn trả ngày (không bắt buộc)', m.due, 'date')}${m.due && selectField('bell', 'remind', 'Nhắc', String(m.remind), REMIND)}</div>`}
+        ${['debt', 'loan'].includes(c?.special) && h`<div class="card">${dateField('calendar-days', 'due', 'Hẹn trả ngày (không bắt buộc)', m.due)}${m.due && selectField('bell', 'remind', 'Nhắc', String(m.remind), REMIND)}</div>`}
         ${this.more ? h`<div class="card">${!debt && personField('Với ai', m, 'users')}${pickField('event', ev ? dot(ev) : 'party-popper', 'Sự kiện', ev?.name, 'Không có')}${checkField('exclude', 'Không tính vào báo cáo', m.exclude, 'Bỏ qua trong báo cáo và ngân sách')}</div>` : h`<div style="text-align:center"><button class="link" data-a="more">Thêm chi tiết</button></div>`}`
     },
     foot: () => saveBtn(done ? 'Xong' : 'Lưu'),
@@ -1049,7 +1125,7 @@ function transferForm(init, done) {
   const rateText = () => swap() && m.amount && m.received ? `Tỷ giá lần này: ${rateOf(m.amount, ua(), m.received, ub())}` : 'Nhập đúng số thật đã trả và đã nhận, app tự tính tỷ giá.'
   const page = {
     title: m.id ? 'Sửa chuyển tiền' : 'Chuyển tiền',
-    body: () => h`<div class="card">${amountField(m.amount, swap() ? 'Số tiền đi' : 'Số tiền', { unit: ua() })}${swap() && h`${amountField(m.received, 'Số nhận được', { name: 'received', unit: ub() })}<p class="mute" id="swap" style="padding:8px 0">${rateText()}</p>`}${pickField('from', dot(wal(m.from)), 'Từ ví', wal(m.from).name)}${pickField('to', dot(wal(m.to)), 'Đến ví', wal(m.to).name)}${textField('calendar', 'date', 'Ngày', m.date, 'date')}${textField('message-square-text', 'note', 'Ghi chú', m.note)}</div><div class="card">${!isGold(ua()) && amountField(m.fee, 'Phí chuyển (nếu có)', { name: 'fee', unit: ua() })}${checkField('exclude', 'Không tính vào báo cáo', m.exclude, 'Riêng phí luôn được tính là khoản chi')}</div>`,
+    body: () => h`<div class="card">${amountField(m.amount, swap() ? 'Số tiền đi' : 'Số tiền', { unit: ua() })}${swap() && h`${amountField(m.received, 'Số nhận được', { name: 'received', unit: ub() })}<p class="mute" id="swap" style="padding:8px 0">${rateText()}</p>`}${pickField('from', dot(wal(m.from)), 'Từ ví', wal(m.from).name)}${pickField('to', dot(wal(m.to)), 'Đến ví', wal(m.to).name)}${dateField('calendar', 'date', 'Ngày', m.date, { required: true })}${textField('message-square-text', 'note', 'Ghi chú', m.note)}</div><div class="card">${!isGold(ua()) && amountField(m.fee, 'Phí chuyển (nếu có)', { name: 'fee', unit: ua() })}${checkField('exclude', 'Không tính vào báo cáo', m.exclude, 'Riêng phí luôn được tính là khoản chi')}</div>`,
     live() { const el = $('#swap', page.el); if (el) el.textContent = rateText() },
     foot: () => saveBtn(done ? 'Xong' : m.id ? 'Lưu' : 'Chuyển tiền'),
     on: {
@@ -1120,7 +1196,7 @@ function walletForm(w) {
   const page = {
     title: m.id ? 'Sửa ví' : 'Thêm ví',
     body: () => h`<div class="card">${m.id ? '' : pickField('unit', 'coins', 'Loại tiền', unitName(m.unit))}${m.id || m.unit !== 'VND' ? '' : selectField('layers', 'kind', 'Loại ví', m.kind, { basic: 'Ví cơ bản', goal: 'Ví tiết kiệm', credit: 'Thẻ tín dụng' })}<div class="f">${dot(m)}<label><small>Tên ví</small><input name="name" id="name" value="${m.name}" autocomplete="off" placeholder="Ví dụ: Tiền mặt"></label></div>${amountField(m.opening, m.kind === 'credit' ? 'Dư nợ ban đầu (số âm nếu đang nợ)' : m.unit === 'VND' ? 'Số dư ban đầu' : 'Đang có sẵn', { name: 'opening', neg: m.unit === 'VND', unit: m.unit })}${m.unit !== 'VND' && amountField(m.opening_cost, `Đã mua hết bao nhiêu${priceOf(m.unit) ? ' (bỏ trống thì lấy giá hôm nay)' : ', tính bằng đồng'}`, { name: 'opening_cost' })}${m.unit !== 'VND' && !priceOf(m.unit) && h`<p class="mute" style="padding:8px 0 12px">App chưa có giá của loại tiền này. Lưu ví xong, bạn mở ví rồi nhập giá, khi đó ví mới được cộng vào tổng.</p>`}</div>
-      ${m.kind === 'goal' && h`<div class="card">${amountField(m.goal_amount, 'Mục tiêu', { name: 'goal_amount' })}${textField('calendar', 'goal_date', 'Ngày kết thúc (không bắt buộc)', m.goal_date, 'date')}</div>`}
+      ${m.kind === 'goal' && h`<div class="card">${amountField(m.goal_amount, 'Mục tiêu', { name: 'goal_amount' })}${dateField('calendar', 'goal_date', 'Ngày kết thúc (không bắt buộc)', m.goal_date)}</div>`}
       ${m.kind === 'credit' && h`<div class="card">${amountField(m.credit_limit, 'Hạn mức tín dụng', { name: 'credit_limit' })}${textField('calendar', 'due_day', 'Ngày phải trả hằng tháng (1–31), để được nhắc', m.due_day || '', 'number', '')}</div>`}
       <div class="card">${checkField('include_total', 'Tính vào tổng', m.include_total, 'Cộng ví này vào tổng số dư và báo cáo chung')}${m.id > 0 && checkField('archived', 'Lưu trữ ví', m.archived, 'Ẩn ví nhưng giữ lại giao dịch')}</div>${look(m, [...new Set([m.icon, ...banksIn(m.name)].filter(i => LOGOS.has(i))), ...WALLET_ICONS], LOGOS.size > 0 && h`<button class="btn soft" style="margin:0 0 14px" data-a="bank">Chọn logo ngân hàng, ví điện tử</button>`)}
       ${m.id > 0 && h`<div class="card pad"><button class="btn soft" data-a="adjust">Điều chỉnh số dư</button><button class="btn bad" data-a="del">Xoá ví</button></div>`}`,
@@ -1296,7 +1372,7 @@ function rateHistory(u) {
 function rateForm(m) {
   const page = {
     title: `Giá ${isGold(m.unit) ? UNITS[m.unit].name.toLowerCase() : UNITS[m.unit].name}`,
-    body: () => h`<div class="card">${amountField(m.price, `Giá mua vào của ${UNITS[m.unit].lot > 1 ? '' : '1 '}${lotOf(m.unit)}`, { name: 'price' })}${m.old ? h`<div class="f">${icon('calendar')}<span class="m"><small>Ngày</small>${dmy(m.date)}</span></div>` : textField('calendar', 'date', 'Ngày', m.date, 'date', 'required')}</div><p class="mute" style="padding:0 16px 12px">Các giao dịch từ ngày này tới lần có giá kế tiếp sẽ được quy đổi lại theo giá mới. Giá nhập tay không bị giá tự động ghi đè.</p>${m.old && h`<div class="card pad"><button class="btn bad" data-a="del">Xoá giá ngày này</button></div>`}`,
+    body: () => h`<div class="card">${amountField(m.price, `Giá mua vào của ${UNITS[m.unit].lot > 1 ? '' : '1 '}${lotOf(m.unit)}`, { name: 'price' })}${m.old ? h`<div class="f">${icon('calendar')}<span class="m"><small>Ngày</small>${dmy(m.date)}</span></div>` : dateField('calendar', 'date', 'Ngày', m.date, { required: true })}</div><p class="mute" style="padding:0 16px 12px">Các giao dịch từ ngày này tới lần có giá kế tiếp sẽ được quy đổi lại theo giá mới. Giá nhập tay không bị giá tự động ghi đè.</p>${m.old && h`<div class="card pad"><button class="btn bad" data-a="del">Xoá giá ngày này</button></div>`}`,
     foot: () => saveBtn(),
     on: {
       save: () => commit('/api/rates', 'POST', { unit: m.unit, date: m.date, price: m.price, source: 'manual' }, 'Đã lưu giá'),
@@ -1400,7 +1476,7 @@ function depositForm(init = {}) {
     body() {
       const w = wal(m.wallet_id), past = loose && m.start_date < today() && m.payout !== 'end'
       return h`<div class="card">${amountField(m.principal, 'Tiền gửi', { name: 'principal', unit: w.unit })}${m.id ? '' : pickField('wallet', dot(w), `Lấy từ ví, dùng được ${money(w.balance - w.locked, w.unit)}`, w.name)}${textField('piggy-bank', 'name', 'Tên sổ', m.name)}</div>
-        <div class="card">${rateField('rate', 'Lãi suất', m.rate)}${rateField('early_rate', 'Lãi suất nếu rút sớm', m.early_rate)}${loose && h`${textField('calendar', 'start_date', 'Ngày gửi', m.start_date, 'date', `required max="${today()}"`)}${textField('calendar-days', 'term', 'Kỳ hạn', m.term || '', 'number', 'min="1"')}${selectField('repeat', 'term_unit', 'Tính theo', m.term_unit, m.id && m.payout === 'month' ? { month: 'Tháng' } : { month: 'Tháng', day: 'Ngày' })}`}${!m.id && h`${selectField('banknote', 'payout', 'Nhận lãi', m.payout, m.term_unit === 'day' ? { end: PAYOUT.end, start: PAYOUT.start } : PAYOUT)}`}${selectField('rotate-ccw', 'on_end', 'Khi đáo hạn', m.on_end, m.payout === 'end' ? ON_END : { close: 'Trả gốc về ví', principal: ON_END.principal })}${textField('message-square-text', 'note', 'Ghi chú', m.note)}</div>
+        <div class="card">${rateField('rate', 'Lãi suất', m.rate)}${rateField('early_rate', 'Lãi suất nếu rút sớm', m.early_rate)}${loose && h`${dateField('calendar', 'start_date', 'Ngày gửi', m.start_date, { required: true, max: today() })}${textField('calendar-days', 'term', 'Kỳ hạn', m.term || '', 'number', 'min="1"')}${selectField('repeat', 'term_unit', 'Tính theo', m.term_unit, m.id && m.payout === 'month' ? { month: 'Tháng' } : { month: 'Tháng', day: 'Ngày' })}`}${!m.id && h`${selectField('banknote', 'payout', 'Nhận lãi', m.payout, m.term_unit === 'day' ? { end: PAYOUT.end, start: PAYOUT.start } : PAYOUT)}`}${selectField('rotate-ccw', 'on_end', 'Khi đáo hạn', m.on_end, m.payout === 'end' ? ON_END : { close: 'Trả gốc về ví', principal: ON_END.principal })}${textField('message-square-text', 'note', 'Ghi chú', m.note)}</div>
         ${past && h`<div class="card">${checkField('past', 'Lãi đã nhận trước hôm nay có sẵn trong số dư', m.past, 'Bật thì app không ghi lại các khoản lãi cũ')}</div>`}
         <p id="preview" style="padding:0 16px 12px">${preview()}</p>${!m.id && h`<p class="mute" style="padding:0 16px 12px">Tiền gửi vẫn nằm trong số dư ví và chuyển sang phần đang khoá. Nếu sổ có từ trước, số dư ví phải gồm cả khoản này.</p>`}${!loose && h`<p class="mute" style="padding:0 16px 12px">Sổ đã nhận lãi nên không đổi được tiền gốc, ngày gửi và kỳ hạn.</p>`}`
     },
@@ -1435,7 +1511,7 @@ function withdrawForm(d) {
   }
   const page = {
     title: 'Rút tiết kiệm',
-    body: () => h`<div class="card">${amountField(m.amount, `Rút bao nhiêu, tối đa ${money(d.principal, u)}`, { unit: u })}${textField('calendar', 'date', 'Ngày rút', m.date, 'date', `required max="${today()}"`)}${amountField(m.interest, `Lãi ngân hàng trả cho phần rút (${pct(d.early_rate)}/năm)`, { name: 'interest', unit: u })}</div><div class="card pad" id="result">${text()}</div><p class="mute" style="padding:0 16px">Lãi được tính theo lãi suất rút sớm. Nếu ngân hàng trả khác, hãy sửa lại cho đúng.</p>`,
+    body: () => h`<div class="card">${amountField(m.amount, `Rút bao nhiêu, tối đa ${money(d.principal, u)}`, { unit: u })}${dateField('calendar', 'date', 'Ngày rút', m.date, { required: true, max: today() })}${amountField(m.interest, `Lãi ngân hàng trả cho phần rút (${pct(d.early_rate)}/năm)`, { name: 'interest', unit: u })}</div><div class="card pad" id="result">${text()}</div><p class="mute" style="padding:0 16px">Lãi được tính theo lãi suất rút sớm. Nếu ngân hàng trả khác, hãy sửa lại cho đúng.</p>`,
     live(k) {
       if (k !== 'interest') { calc(); const i = $('[name=interest]', page.el); if (i) { i.value = typed(m.interest, u); const s = $('small.hint', i.parentNode); if (s) s.textContent = hint(m.interest, u) } }
       $('#result', page.el).innerHTML = text()
@@ -1485,7 +1561,7 @@ function budgetForm(b) {
     title: m.id ? 'Sửa ngân sách' : 'Thêm ngân sách',
     body() {
       const c = m.category_id > 0 ? cat(m.category_id) : null, w = wal(m.wallet_id)
-      return h`<div class="card">${pickField('cat', c ? dot(c) : 'layers', 'Nhóm', c ? c.name : m.category_id === 0 ? 'Tất cả các nhóm chi' : '', 'Chọn nhóm')}${amountField(m.amount)}${selectField('calendar', 'period', 'Thời gian', m.period, { week: 'Tuần này', month: 'Tháng này', quarter: 'Quý này', year: 'Năm nay', custom: 'Tự chọn ngày' })}${m.period === 'custom' && h`${textField('calendar-days', 'start_date', 'Từ ngày', m.start_date, 'date')}${textField('calendar-days', 'end_date', 'Đến ngày', m.end_date, 'date')}`}${pickField('wallet', w ? dot(w) : 'wallet', 'Ví', w ? w.name : 'Mọi ví')}</div>${m.period !== 'custom' && h`<div class="card">${checkField('repeats', 'Lặp lại ngân sách', m.repeats, 'Tự mở lại khi sang kỳ mới')}</div>`}`
+      return h`<div class="card">${pickField('cat', c ? dot(c) : 'layers', 'Nhóm', c ? c.name : m.category_id === 0 ? 'Tất cả các nhóm chi' : '', 'Chọn nhóm')}${amountField(m.amount)}${selectField('calendar', 'period', 'Thời gian', m.period, { week: 'Tuần này', month: 'Tháng này', quarter: 'Quý này', year: 'Năm nay', custom: 'Tự chọn ngày' })}${m.period === 'custom' && h`${dateField('calendar-days', 'start_date', 'Từ ngày', m.start_date, { required: true })}${dateField('calendar-days', 'end_date', 'Đến ngày', m.end_date, { required: true })}`}${pickField('wallet', w ? dot(w) : 'wallet', 'Ví', w ? w.name : 'Mọi ví')}</div>${m.period !== 'custom' && h`<div class="card">${checkField('repeats', 'Lặp lại ngân sách', m.repeats, 'Tự mở lại khi sang kỳ mới')}</div>`}`
     },
     foot: () => saveBtn(),
     on: {
@@ -1559,7 +1635,7 @@ function scheduleForm(s) {
     body() {
       const c = m.category_id ? cat(m.category_id) : null, w = wal(m.wallet_id)
       return h`<div class="card">${amountField(m.amount, 'Số tiền', { unit: w.unit })}${pickField('cat', c ? dot(c) : 'circle-plus', 'Nhóm', c?.name, 'Chọn nhóm')}${textField('message-square-text', 'note', 'Ghi chú', m.note)}${pickField('wallet', dot(w), 'Ví', w.name)}</div>
-        <div class="card">${selectField('repeat', 'freq', 'Lặp theo', m.freq, { day: 'Ngày', week: 'Tuần', month: 'Tháng', year: 'Năm' })}${textField('rotate-ccw', 'every', `Cứ mỗi bao nhiêu ${FREQ[m.freq]}`, m.every, 'number')}${textField('calendar', 'start_date', 'Tính từ ngày', m.start_date, 'date')}${textField('calendar-days', 'until_date', 'Lặp đến ngày (bỏ trống là mãi mãi)', m.until_date, 'date')}${textField('target', 'max_count', 'Số lần lặp (0 là không giới hạn)', m.max_count, 'number')}</div><p class="mute" style="padding:0 16px 12px">Lần đầu tiên rơi vào ${FREQ[m.freq]} kế tiếp sau ngày bắt đầu.</p>
+        <div class="card">${selectField('repeat', 'freq', 'Lặp theo', m.freq, { day: 'Ngày', week: 'Tuần', month: 'Tháng', year: 'Năm' })}${textField('rotate-ccw', 'every', `Cứ mỗi bao nhiêu ${FREQ[m.freq]}`, m.every, 'number')}${dateField('calendar', 'start_date', 'Tính từ ngày', m.start_date, { required: true })}${dateField('calendar-days', 'until_date', 'Lặp đến ngày (bỏ trống là mãi mãi)', m.until_date)}${textField('target', 'max_count', 'Số lần lặp (0 là không giới hạn)', m.max_count, 'number')}</div><p class="mute" style="padding:0 16px 12px">Lần đầu tiên rơi vào ${FREQ[m.freq]} kế tiếp sau ngày bắt đầu.</p>
         ${m.id > 0 && h`<div class="card pad"><button class="btn bad" data-a="del">Xoá lịch</button></div>`}`
     },
     foot: () => saveBtn(),
@@ -1719,7 +1795,7 @@ function bigForm(l, month) {
     body: () => h`${run && h`<div class="card">${seg('one', one ? '1' : '', { 1: `Chỉ ${name}`, '': `Cả ${lasts(l)} tháng` })}</div>`}
       <div class="card">${!one && h`<div style="padding-top:6px">${seg('flow', String(m.flow), { 1: 'Thu', '-1': 'Chi' })}</div>${textField('message-square-text', 'name', 'Tên khoản', m.name, 'text', 'placeholder="Ví dụ: Lương"')}`}
         ${amountField(m.amount, one || m.every === 'once' ? 'Số tiền' : 'Số tiền mỗi tháng', { color: m.flow > 0 ? 'var(--blue)' : 'var(--red)' })}
-        ${!one && h`${m.id > 0 && textField('calendar', 'from_month', m.every === 'once' ? 'Tháng' : 'Bắt đầu từ tháng', m.from_month, 'month', 'required')}<div style="border-top:1px solid var(--line);padding-top:4px">${seg('every', m.every, { once: 'Một lần', month: 'Lặp lại hằng tháng' })}</div>
+        ${!one && h`${m.id > 0 && monthField('calendar', 'from_month', m.every === 'once' ? 'Tháng' : 'Bắt đầu từ tháng', m.from_month, { required: true })}<div style="border-top:1px solid var(--line);padding-top:4px">${seg('every', m.every, { once: 'Một lần', month: 'Lặp lại hằng tháng' })}</div>
         ${m.every === 'month' && h`<div class="f">${icon('repeat')}<label><small>Lặp trong bao nhiêu tháng</small><input name="count" id="count" type="text" inputmode="numeric" autocomplete="off" maxlength="3" value="${count || ''}"></label></div>${seg('count', String(count), { 3: '3 tháng', 6: '6 tháng', 12: '1 năm', 24: '2 năm' })}<p class="mute" id="span" style="padding-bottom:12px">${span()}</p>`}`}</div>
       ${one && h`<p class="mute" style="padding:0 16px 12px">Các tháng khác không đổi.</p>`}
       ${m.id > 0 && h`<div class="card pad"><button class="btn bad" data-a="del">${one ? `Bỏ khỏi ${name}` : run ? `Xoá cả ${lasts(l)} tháng` : 'Xoá khoản này'}</button></div>`}`,
@@ -1814,7 +1890,7 @@ function eventForm(e) {
   const m = { id: 0, name: '', icon: 'plane', color: COLORS[2], end_date: '', finished: false, ...e }
   const page = {
     title: m.id ? 'Sửa sự kiện' : 'Thêm sự kiện',
-    body: () => h`<div class="card"><div class="f">${dot(m)}<label><small>Tên sự kiện</small><input name="name" id="name" value="${m.name}" autocomplete="off" placeholder="Ví dụ: Đi Đà Lạt"></label></div>${textField('calendar', 'end_date', 'Ngày kết thúc (không bắt buộc)', m.end_date, 'date')}${m.id > 0 && checkField('finished', 'Đánh dấu đã kết thúc', m.finished)}</div>${look(m, CAT_ICONS)}${m.id > 0 && h`<div class="card pad"><button class="btn bad" data-a="del">Xoá sự kiện</button></div>`}`,
+    body: () => h`<div class="card"><div class="f">${dot(m)}<label><small>Tên sự kiện</small><input name="name" id="name" value="${m.name}" autocomplete="off" placeholder="Ví dụ: Đi Đà Lạt"></label></div>${dateField('calendar', 'end_date', 'Ngày kết thúc (không bắt buộc)', m.end_date)}${m.id > 0 && checkField('finished', 'Đánh dấu đã kết thúc', m.finished)}</div>${look(m, CAT_ICONS)}${m.id > 0 && h`<div class="card pad"><button class="btn bad" data-a="del">Xoá sự kiện</button></div>`}`,
     foot: () => saveBtn(),
     on: {
       ...lookOn(m, () => page), save: () => commit('/api/events', 'POST', m, 'Đã lưu sự kiện'),
