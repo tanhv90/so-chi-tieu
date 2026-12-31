@@ -1,0 +1,192 @@
+/// Sổ tiết kiệm. Tiền gốc vẫn nằm trong số dư của ví ngân hàng, chỉ bị khoá lại; vì vậy gửi vào và
+/// nhận gốc về không sinh giao dịch. Chỉ tiền lãi được ghi vào sổ, thành khoản thu.
+namespace ledger
+
+/// `payout`: `end` (cuối kỳ), `month` (hằng tháng), `start` (trả trước).
+/// `on_end`: `close` (trả về ví), `principal` (gửi tiếp gốc), `all` (gửi tiếp cả gốc lẫn lãi).
+/// Lãi suất tính bằng phần vạn mỗi năm: 6% là 600. `paid` là lãi đã nhận ứng với phần gốc còn lại.
+@derive(std.Json, sql.Row)
+pub struct Deposit {
+    pub id: i64 = 0, pub wallet_id: i64, pub name: str, pub principal: i64, pub rate: i64, pub early_rate: i64 = 0,
+    pub start_date: str, pub term: i64, pub term_unit: str = "month", pub end_date: str = "", pub payout: str = "end",
+    pub on_end: str = "close", pub note: str = "", pub closed_date: str = "", pub next_date: str = "",
+    pub step: i64 = 0, pub paid: i64 = 0, pub review: bool = false, pub parent_id: i64 = 0,
+    pub earned: i64 = 0, pub expect: i64 = 0,
+}
+
+/// Rút một phần hoặc tất toán sớm. `interest` là tổng lãi ngân hàng trả cho phần rút.
+@derive(std.Json)
+pub struct Withdraw { pub amount: i64, pub interest: i64, pub date: str, pub today: str }
+
+pub fn days_between(from: str, to: str) -> i64 fails { Bad } {
+    std.time.days_from_civil(read_date(to)?) - std.time.days_from_civil(read_date(from)?)
+}
+
+/// Gốc × lãi suất × số ngày ÷ 365, làm tròn đến đồng (hoặc cent). Chia trước rồi nhân để không tràn số.
+pub fn interest_of(principal: i64, rate: i64, days: i64) -> i64 {
+    let year: i64 = 3_650_000
+    let n: i64 = rate * days
+    principal / year * n + (principal % year * n + year / 2) / year
+}
+
+pub fn deposits() -> Vec<Deposit> needs { sql.Db } fails { sql.Error, Bad } {
+    let list: Vec<Deposit> = sql"SELECT d.id, d.wallet_id, d.name, d.principal, d.rate, d.early_rate, d.start_date, d.term, d.term_unit, d.end_date, d.payout, d.on_end, d.note, d.closed_date, d.next_date, d.step, d.paid, d.review, d.parent_id, coalesce((SELECT sum(t.amount * c.flow) FROM transactions t JOIN categories c ON c.id = t.category_id WHERE t.deposit_id = d.id), 0) AS earned, 0 AS expect FROM deposits d ORDER BY d.closed_date <> '', d.end_date, d.created, d.id".query_as<Deposit>()?
+    for i in 0..list.len() {
+        let d: Deposit = list[i].clone()
+        if d.closed_date == "" && d.payout != "start" {
+            list[i].expect = interest_of(d.principal, d.rate, days_between(d.start_date, d.end_date)?) - d.paid
+        }
+    }
+    list
+}
+
+pub fn deposit(id: i64) -> Deposit needs { sql.Db } fails { sql.Error, Bad } {
+    for d in deposits()? { if d.id == id { return d.clone() } }
+    fail Bad { msg: "Sổ tiết kiệm không còn tồn tại" }
+}
+
+/// Tiền trong ví chưa bị khoá trong sổ tiết kiệm nào.
+fn free_money(wallet: i64, today: str) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
+    for w in wallets(today)? { if w.id == wallet { return w.balance - w.locked } }
+    fail Bad { msg: "Chưa chọn ví" }
+}
+
+/// `id` là mã giao dịch: cố định theo ngày cho phần app tự ghi, để hai máy không ghi trùng.
+priv fn post_interest(id: i64, d: Deposit, amount: i64, date: str) needs { sql.Db } fails { sql.Error, Bad } {
+    if amount == 0 { return }
+    let had: i64 = sql"SELECT count(*) FROM transactions WHERE id = $id".scalar<i64>()?
+    if had > 0 { return }
+    let cat: i64 = special_id(if amount > 0 { "interest" } else { "other_out" })?
+    let size: i64 = if amount > 0 { amount } else { 0 - amount }
+    let note: str = if amount > 0 { "Lãi ${d.name}" } else { "Hoàn lãi đã nhận trước, ${d.name}" }
+    let _ = sql"INSERT INTO transactions(id, wallet_id, category_id, amount, vnd, note, date, deposit_id, created, author) VALUES($id, ${d.wallet_id}, $cat, $size, ${priced(d.wallet_id, size, date)?}, $note, $date, ${d.id}, (SELECT at FROM ctx), (SELECT actor FROM ctx))".exec()?
+}
+
+fn end_of(start: str, term: i64, unit: str) -> str fails { Bad } { occurrence(start, unit, term, 1)? }
+
+/// Ghi một sổ mới vào DB. `past_day` khác rỗng nghĩa là lãi trước ngày đó đã có sẵn trong số dư ví.
+priv fn open_deposit(id: i64, d: Deposit, past_day: str) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
+    let end: str = end_of(d.start_date, d.term, d.term_unit)?
+    let step: i64 = 0
+    let paid: i64 = 0
+    let next: str = end.clone()
+    let upfront: i64 = if d.payout == "start" { interest_of(d.principal, d.rate, days_between(d.start_date, end)?) } else { 0 }
+    paid = upfront
+    if d.payout == "month" {
+        next = occurrence(d.start_date, "month", 1, 1)?
+        while past_day != "" && next < past_day && next < end {
+            step += 1
+            paid = interest_of(d.principal, d.rate, days_between(d.start_date, next)?)
+            next = occurrence(d.start_date, "month", 1, step + 1)?
+        }
+    }
+    let _ = sql"INSERT INTO deposits(id, wallet_id, name, principal, rate, early_rate, start_date, term, term_unit, end_date, payout, on_end, note, next_date, step, paid, review, parent_id, created) VALUES($id, ${d.wallet_id}, ${d.name}, ${d.principal}, ${d.rate}, ${d.early_rate}, ${d.start_date}, ${d.term}, ${d.term_unit}, $end, ${d.payout}, ${d.on_end}, ${d.note}, $next, $step, $paid, ${d.review}, ${d.parent_id}, (SELECT at FROM ctx))".exec()?
+    if upfront > 0 && !(past_day != "" && d.start_date < past_day) { post_interest(fixed_id("lai/$id/${d.start_date}"), deposit(id)?, upfront, d.start_date)? }
+    id
+}
+
+/// Mở sổ, hoặc sửa sổ đang chạy. Khi sửa chỉ đổi được tên, lãi suất, cách tái tục, ghi chú, và số tiền
+/// gốc nếu chưa nhận lãi. `past` là lãi các kỳ đã qua đã nằm sẵn trong số dư ví.
+pub fn save_deposit(d: Deposit, today: str, past: bool) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
+    let unit: str = wallet_unit(d.wallet_id)?
+    if unit == "SJC" || unit == "NHAN" { fail Bad { msg: "Ví vàng không mở sổ tiết kiệm được" } }
+    check_money(d.principal, unit)?
+    if d.rate <= 0 || d.rate > 3000 { fail Bad { msg: "Lãi suất phải lớn hơn 0 và không quá 30%/năm" } }
+    if d.early_rate < 0 || d.early_rate > d.rate { fail Bad { msg: "Lãi rút sớm phải từ 0 đến lãi suất của sổ" } }
+    if d.on_end != "close" && d.on_end != "principal" && d.on_end != "all" { fail Bad { msg: "Cách xử lý khi đáo hạn không hợp lệ" } }
+    let name: str = check_name(d.name)?
+    let note: str = d.note.trim()
+    if note.len() > 2000 { fail Bad { msg: "Ghi chú quá dài" } }
+    if d.id != 0 {
+        let old: Deposit = deposit(d.id)?
+        if old.closed_date != "" { fail Bad { msg: "Sổ đã tất toán, không sửa được" } }
+        if d.principal != old.principal {
+            if old.paid != 0 { fail Bad { msg: "Sổ đã nhận lãi nên không đổi được tiền gốc" } }
+            if d.principal - old.principal > free_money(old.wallet_id, today)? { fail Bad { msg: "Ví không đủ tiền dùng được" } }
+        }
+        let paid: i64 = old.paid
+        if old.payout == "start" && d.rate != old.rate {
+            paid = interest_of(old.principal, d.rate, days_between(old.start_date, old.end_date)?)
+            let _ = sql"UPDATE transactions SET amount = $paid, vnd = ${priced(old.wallet_id, paid, old.start_date)?} WHERE deposit_id = ${old.id} AND date = ${old.start_date}".exec()?
+        }
+        let _ = sql"UPDATE deposits SET name = $name, principal = ${d.principal}, rate = ${d.rate}, early_rate = ${d.early_rate}, on_end = ${d.on_end}, note = $note, paid = $paid, review = 0 WHERE id = ${d.id}".exec()?
+        return d.id
+    }
+    if d.payout != "end" && d.payout != "month" && d.payout != "start" { fail Bad { msg: "Cách nhận lãi không hợp lệ" } }
+    if d.term_unit != "month" && d.term_unit != "day" { fail Bad { msg: "Kỳ hạn không hợp lệ" } }
+    if d.term < 1 || d.term > (if d.term_unit == "month" { 120 } else { 3650 }) { fail Bad { msg: "Kỳ hạn không hợp lệ" } }
+    if d.payout == "month" && d.term_unit != "month" { fail Bad { msg: "Nhận lãi hằng tháng cần kỳ hạn tính theo tháng" } }
+    let start: str = clean_date(d.start_date)?
+    if start > today { fail Bad { msg: "Ngày gửi không được ở tương lai" } }
+    if end_of(start, d.term, d.term_unit)? <= today { fail Bad { msg: "Sổ này đã đáo hạn rồi, hãy nhập kỳ đang gửi" } }
+    if d.principal > free_money(d.wallet_id, today)? && !is_late()? { fail Bad { msg: "Số dư ví phải gồm cả tiền gửi. Ví này không đủ tiền dùng được" } }
+    let fresh: Deposit = d.clone()
+    fresh.name = name
+    fresh.note = note
+    fresh.start_date = start
+    fresh.review = false
+    fresh.parent_id = 0
+    let id: i64 = open_deposit(new_id()?, fresh, if past { today } else { "" })?
+    run_deposits(today)?
+    id
+}
+
+/// Xử lý một mốc của sổ: trả lãi tháng, hoặc đáo hạn rồi tất toán hay mở kỳ mới.
+priv fn advance(d: Deposit) needs { sql.Db } fails { sql.Error, Bad } {
+    let date: str = d.next_date.clone()
+    let got: i64 = 0
+    if d.payout != "start" {
+        let from: str = if d.payout == "month" { occurrence(d.start_date, "month", 1, d.step)? } else { d.start_date.clone() }
+        got = interest_of(d.principal, d.rate, days_between(from, date)?)
+        post_interest(fixed_id("lai/${d.id}/$date"), d, got, date)?
+    }
+    let step: i64 = d.step + 1
+    let paid: i64 = d.paid + got
+    if date < d.end_date {
+        let next: str = occurrence(d.start_date, "month", 1, step + 1)?
+        let _ = sql"UPDATE deposits SET step = $step, paid = $paid, next_date = $next WHERE id = ${d.id}".exec()?
+        return
+    }
+    let _ = sql"UPDATE deposits SET step = $step, paid = $paid, next_date = '', closed_date = ${d.end_date} WHERE id = ${d.id}".exec()?
+    if d.on_end == "close" { return }
+    let again: Deposit = d.clone()
+    again.start_date = d.end_date.clone()
+    again.review = true
+    again.parent_id = d.id
+    if d.on_end == "all" && d.payout == "end" { again.principal = d.principal + got }
+    let _ = open_deposit(fixed_id("tai-tuc/${d.id}"), again, "")?
+}
+
+pub fn run_deposits(today: str) needs { sql.Db } fails { sql.Error, Bad } {
+    for _ in 0..600 {
+        let busy: bool = false
+        for d in deposits()? {
+            if d.next_date == "" || d.next_date > today { continue }
+            advance(d)?
+            busy = true
+        }
+        if !busy { return }
+    }
+}
+
+pub fn withdraw(id: i64, w: Withdraw) needs { sql.Db } fails { sql.Error, Bad } {
+    let d: Deposit = deposit(id)?
+    if d.closed_date != "" { fail Bad { msg: "Sổ này đã tất toán" } }
+    let date: str = clean_date(w.date)?
+    if date < d.start_date || date > clean_date(w.today)? || date >= d.end_date { fail Bad { msg: "Ngày rút phải từ ngày gửi đến hôm nay" } }
+    if w.amount <= 0 || w.amount > d.principal { fail Bad { msg: "Số tiền rút phải lớn hơn 0 và không quá tiền gốc" } }
+    if w.interest < 0 || w.interest > MAX_AMOUNT { fail Bad { msg: "Tiền lãi không hợp lệ" } }
+    let share: i64 = mul_div(w.amount, d.paid, d.principal)
+    post_interest(new_id()?, d, w.interest - share, date)?
+    if w.amount == d.principal {
+        let _ = sql"UPDATE deposits SET closed_date = $date, next_date = '', paid = ${w.interest} WHERE id = $id".exec()?
+        return
+    }
+    let _ = sql"UPDATE deposits SET principal = ${d.principal - w.amount}, paid = ${d.paid - share} WHERE id = $id".exec()?
+}
+
+/// Xoá sổ nhập nhầm, kèm các khoản lãi app đã ghi cho nó.
+pub fn delete_deposit(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM transactions WHERE deposit_id = $id".exec()?
+    let _ = sql"DELETE FROM deposits WHERE id = $id".exec()?
+}

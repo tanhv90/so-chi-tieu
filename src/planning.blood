@@ -1,0 +1,219 @@
+/// Ngân sách, sự kiện, giao dịch định kỳ, hoá đơn và báo cáo.
+namespace ledger
+
+@derive(std.Json, sql.Row)
+pub struct Budget {
+    pub id: i64 = 0, pub category_id: i64 = 0, pub wallet_id: i64 = 0, pub amount: i64, pub period: str,
+    pub start_date: str = "", pub end_date: str = "", pub repeats: bool = false, pub spent: i64 = 0,
+}
+
+@derive(std.Json, sql.Row)
+pub struct Event {
+    pub id: i64 = 0, pub name: str, pub icon: str, pub color: str, pub end_date: str = "",
+    pub finished: bool = false, pub spent: i64 = 0, pub earned: i64 = 0,
+}
+
+/// `kind` là `recurring` (tự ghi sổ) hoặc `bill` (nhắc, bấm trả mới ghi sổ).
+@derive(std.Json, sql.Row)
+pub struct Schedule {
+    pub id: i64 = 0, pub kind: str, pub wallet_id: i64, pub category_id: i64, pub amount: i64, pub note: str = "",
+    pub freq: str, pub every: i64 = 1, pub start_date: str, pub until_date: str = "", pub max_count: i64 = 0,
+    pub step: i64 = 0, pub done: i64 = 0, pub next_date: str = "", pub last_date: str = "",
+}
+
+@derive(std.Json, sql.Row)
+pub struct CategorySum { pub category_id: i64, pub total: i64, pub count: i64 }
+
+@derive(std.Json, sql.Row)
+pub struct DaySum { pub date: str, pub income: i64, pub expense: i64 }
+
+@derive(std.Json, sql.Row)
+pub struct Flows {
+    pub income: i64, pub expense: i64, pub debt: i64, pub loan: i64, pub other: i64, pub inflow: i64, pub outflow: i64,
+}
+
+@derive(std.Json)
+pub struct Report {
+    pub opening: i64, pub ending: i64, pub fx: i64, pub flows: Flows, pub categories: Vec<CategorySum>, pub days: Vec<DaySum>,
+}
+
+/// Ngân sách cho "mọi ví" bỏ qua các ví đã tắt "Tính vào tổng".
+pub fn budgets() -> Vec<Budget> needs { sql.Db } fails { sql.Error } { budgets_where(sql"1 = 1")? }
+
+/// Riêng các ngân sách đang chạy, để bộ nhắc mỗi phút khỏi cộng lại mọi kỳ cũ.
+pub fn live_budgets(today: str) -> Vec<Budget> needs { sql.Db } fails { sql.Error } {
+    budgets_where(sql"b.start_date <= $today AND b.end_date >= $today")?
+}
+
+priv fn budgets_where(pick: sql.Query) -> Vec<Budget> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT b.id, b.category_id, b.wallet_id, b.amount, b.period, b.start_date, b.end_date, b.repeats, coalesce((SELECT sum(t.vnd) FROM transactions t JOIN categories c ON c.id = t.category_id WHERE c.kind = 'expense' AND t.exclude = 0 AND t.date >= b.start_date AND t.date <= b.end_date AND (b.category_id = 0 OR c.id = b.category_id OR c.parent_id = b.category_id) AND (t.wallet_id = b.wallet_id OR (b.wallet_id = 0 AND t.wallet_id IN (SELECT id FROM wallets WHERE include_total = 1)))), 0) AS spent FROM budgets b WHERE $pick ORDER BY b.end_date, b.created, b.id".query_as<Budget>()?
+}
+
+pub fn save_budget(b: Budget, today: str) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
+    check_amount(b.amount)?
+    if b.category_id != 0 && category(b.category_id)?.kind != "expense" { fail Bad { msg: "Chỉ lập ngân sách cho nhóm chi" } }
+    if b.wallet_id != 0 { check_wallet(b.wallet_id)? }
+    let custom: bool = b.period == "custom"
+    let span: Span = if custom {
+        Span { start: clean_date(b.start_date)?, end: clean_date(b.end_date)? }
+    } else {
+        period_of(b.period, today)?
+    }
+    if span.end < span.start { fail Bad { msg: "Ngày kết thúc phải sau ngày bắt đầu" } }
+    let repeats: bool = b.repeats && !custom
+    let dup: i64 = sql"SELECT count(*) FROM budgets WHERE id <> ${b.id} AND category_id = ${b.category_id} AND wallet_id = ${b.wallet_id} AND start_date = ${span.start} AND end_date = ${span.end}".scalar<i64>()?
+    if dup > 0 { fail Bad { msg: "Đã có ngân sách cho nhóm này trong cùng thời gian" } }
+    if b.id == 0 {
+        return sql"INSERT INTO budgets(id, category_id, wallet_id, amount, period, start_date, end_date, repeats, created) VALUES(${new_id()?}, ${b.category_id}, ${b.wallet_id}, ${b.amount}, ${b.period}, ${span.start}, ${span.end}, $repeats, (SELECT at FROM ctx)) RETURNING id".scalar<i64>()?
+    }
+    let _ = sql"UPDATE budgets SET category_id = ${b.category_id}, wallet_id = ${b.wallet_id}, amount = ${b.amount}, period = ${b.period}, start_date = ${span.start}, end_date = ${span.end}, repeats = $repeats WHERE id = ${b.id}".exec()?
+    b.id
+}
+
+/// Ngân sách lặp lại đã hết kỳ: giữ bản cũ làm lịch sử, mở bản mới cho kỳ hiện tại.
+priv fn roll_budgets(today: str) needs { sql.Db } fails { sql.Error, Bad } {
+    let old: Vec<Budget> = sql"SELECT id, category_id, wallet_id, amount, period, start_date, end_date, repeats, 0 AS spent FROM budgets WHERE repeats = 1 AND end_date < $today".query_as<Budget>()?
+    for b in old {
+        let _ = sql"UPDATE budgets SET repeats = 0 WHERE id = ${b.id}".exec()?
+        let span: Span = period_of(b.period, today)?
+        let dup: i64 = sql"SELECT count(*) FROM budgets WHERE category_id = ${b.category_id} AND wallet_id = ${b.wallet_id} AND start_date = ${span.start} AND end_date = ${span.end}".scalar<i64>()?
+        if dup > 0 { continue }
+        let _ = sql"INSERT INTO budgets(id, category_id, wallet_id, amount, period, start_date, end_date, repeats, created) VALUES(${fixed_id("ngan-sach/${b.id}/${span.start}")}, ${b.category_id}, ${b.wallet_id}, ${b.amount}, ${b.period}, ${span.start}, ${span.end}, 1, (SELECT at FROM ctx))".exec()?
+    }
+}
+
+pub fn events() -> Vec<Event> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT e.id, e.name, e.icon, e.color, e.end_date, e.finished, coalesce(s.spent, 0) AS spent, coalesce(s.earned, 0) AS earned FROM events e LEFT JOIN (SELECT t.event_id, sum(CASE WHEN c.flow < 0 THEN t.vnd ELSE 0 END) AS spent, sum(CASE WHEN c.flow > 0 THEN t.vnd ELSE 0 END) AS earned FROM transactions t JOIN categories c ON c.id = t.category_id WHERE t.event_id <> 0 GROUP BY t.event_id) s ON s.event_id = e.id ORDER BY e.created DESC, e.id DESC".query_as<Event>()?
+}
+
+pub fn save_event(e: Event) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
+    let name: str = check_name(e.name)?
+    let end: str = if e.end_date.len() == 0 { "" } else { clean_date(e.end_date)? }
+    if e.id == 0 {
+        return sql"INSERT INTO events(id, name, icon, color, end_date, created) VALUES(${new_id()?}, $name, ${e.icon}, ${e.color}, $end, (SELECT at FROM ctx)) RETURNING id".scalar<i64>()?
+    }
+    let _ = sql"UPDATE events SET name = $name, icon = ${e.icon}, color = ${e.color}, end_date = $end, finished = ${e.finished} WHERE id = ${e.id}".exec()?
+    if e.finished { stop_travel(e.id)? }
+    e.id
+}
+
+priv fn stop_travel(event: i64) needs { sql.Db } fails { sql.Error } {
+    let key: str = std.text.show(event)
+    let _ = sql"DELETE FROM settings WHERE key = 'travel' AND value = $key".exec()?
+}
+
+pub fn delete_event(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE transactions SET event_id = 0 WHERE event_id = $id".exec()?
+    let _ = sql"DELETE FROM events WHERE id = $id".exec()?
+    stop_travel(id)?
+}
+
+pub fn schedules() -> Vec<Schedule> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, kind, wallet_id, category_id, amount, note, freq, every, start_date, until_date, max_count, step, done, next_date, last_date FROM schedules ORDER BY next_date = '', next_date, created, id".query_as<Schedule>()?
+}
+
+pub fn schedule_by(id: i64) -> Schedule needs { sql.Db } fails { sql.Error, Bad } {
+    sql"SELECT id, kind, wallet_id, category_id, amount, note, freq, every, start_date, until_date, max_count, step, done, next_date, last_date FROM schedules WHERE id = $id".query_opt<Schedule>()?
+        ?? fail Bad { msg: "Lịch này không còn tồn tại" }
+}
+
+/// Lưu lịch. Ngày bắt đầu là mốc: lần đầu tiên rơi vào chu kỳ kế tiếp.
+pub fn save_schedule(s: Schedule, today: str) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
+    check_money(s.amount, wallet_unit(s.wallet_id)?)?
+    if s.kind != "recurring" && s.kind != "bill" { fail Bad { msg: "Loại lịch không hợp lệ" } }
+    let c: Category = category(s.category_id)?
+    if c.kind == "debt" || c.special.starts_with("transfer") { fail Bad { msg: "Nhóm này không dùng cho lịch được" } }
+    if s.kind == "bill" && c.kind != "expense" { fail Bad { msg: "Hoá đơn phải thuộc nhóm chi" } }
+    if s.every < 1 || s.every > 366 { fail Bad { msg: "Chu kỳ lặp không hợp lệ" } }
+    if s.max_count < 0 { fail Bad { msg: "Số lần không hợp lệ" } }
+    let start: str = clean_date(s.start_date)?
+    let until: str = if s.until_date.len() == 0 { "" } else { clean_date(s.until_date)? }
+    let last: str = if s.id == 0 { "" } else { schedule_by(s.id)?.last_date }
+    let done: i64 = if s.id == 0 { 0 } else { schedule_by(s.id)?.done }
+    let step: i64 = 1
+    let next: str = occurrence(start, s.freq, s.every, step)?
+    while next < today || next <= last {
+        step += 1
+        next = occurrence(start, s.freq, s.every, step)?
+    }
+    if (until != "" && next > until) || (s.max_count > 0 && done >= s.max_count) { next = "" }
+    if s.id == 0 {
+        return sql"INSERT INTO schedules(id, kind, wallet_id, category_id, amount, note, freq, every, start_date, until_date, max_count, step, next_date, created) VALUES(${new_id()?}, ${s.kind}, ${s.wallet_id}, ${c.id}, ${s.amount}, ${s.note}, ${s.freq}, ${s.every}, $start, $until, ${s.max_count}, $step, $next, (SELECT at FROM ctx)) RETURNING id".scalar<i64>()?
+    }
+    let _ = sql"UPDATE schedules SET wallet_id = ${s.wallet_id}, category_id = ${c.id}, amount = ${s.amount}, note = ${s.note}, freq = ${s.freq}, every = ${s.every}, start_date = $start, until_date = $until, max_count = ${s.max_count}, step = $step, next_date = $next WHERE id = ${s.id}".exec()?
+    s.id
+}
+
+/// Ghi một lần của lịch vào sổ với ngày `date`, rồi dời sang lần kế tiếp.
+pub fn post_schedule(s: Schedule, date: str) needs { sql.Db } fails { sql.Error, Bad } {
+    if s.next_date == "" { fail Bad { msg: "Lịch này đã kết thúc" } }
+    record_period(s, s.next_date, date)?
+    next_period(s)?
+}
+
+/// Bỏ qua kỳ này: không ghi gì vào sổ, chỉ dời lịch sang lần kế tiếp.
+pub fn skip_schedule(s: Schedule) needs { sql.Db } fails { sql.Error, Bad } {
+    if s.next_date == "" { fail Bad { msg: "Lịch này đã kết thúc" } }
+    next_period(s)?
+}
+
+/// Kỳ `due` của lịch đã được ghi vào sổ chưa.
+pub fn period_recorded(s: Schedule, due: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let id: i64 = fixed_id("lich/${s.id}/$due")
+    sql"SELECT count(*) FROM transactions WHERE id = $id".scalar<i64>()? > 0
+}
+
+/// Ghi kỳ `due` vào sổ với ngày `date`, không động tới lịch.
+pub fn record_period(s: Schedule, due: str, date: str) needs { sql.Db } fails { sql.Error, Bad } {
+    // Mã theo kỳ của lịch, nên một kỳ không bao giờ ghi hai lần dù hai máy cùng bấm.
+    let id: i64 = fixed_id("lich/${s.id}/$due")
+    let had: i64 = sql"SELECT count(*) FROM transactions WHERE id = $id".scalar<i64>()?
+    if had == 0 { let _ = sql"INSERT INTO transactions(id, wallet_id, category_id, amount, vnd, note, date, created, author) VALUES($id, ${s.wallet_id}, ${s.category_id}, ${s.amount}, ${priced(s.wallet_id, s.amount, date)?}, ${s.note}, $date, (SELECT at FROM ctx), (SELECT actor FROM ctx))".exec()? }
+}
+
+priv fn next_period(s: Schedule) needs { sql.Db } fails { sql.Error, Bad } {
+    let step: i64 = s.step + 1
+    let done: i64 = s.done + 1
+    let next: str = occurrence(s.start_date, s.freq, s.every, step)?
+    if (s.until_date != "" && next > s.until_date) || (s.max_count > 0 && done >= s.max_count) { next = "" }
+    let _ = sql"UPDATE schedules SET step = $step, done = $done, next_date = $next, last_date = ${s.next_date} WHERE id = ${s.id}".exec()?
+}
+
+/// Có việc nào của [[catch_up]] đang chờ không. Hỏi trước để không ghi vào sổ mỗi lần mở app.
+pub fn has_due(today: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT (SELECT count(*) FROM schedules WHERE kind = 'recurring' AND next_date <> '' AND next_date <= $today) + (SELECT count(*) FROM deposits WHERE next_date <> '' AND next_date <= $today) + (SELECT count(*) FROM budgets WHERE repeats = 1 AND end_date < $today)".scalar<i64>()? > 0
+}
+
+/// Việc phải làm khi sang ngày mới: ghi giao dịch định kỳ đến hạn và mở kỳ ngân sách mới.
+pub fn catch_up(today: str) needs { sql.Db } fails { sql.Error, Bad } {
+    // Mỗi vòng ghi một lần cho từng lịch; 400 vòng đủ cho hơn một năm lịch hằng ngày không mở app.
+    for _ in 0..400 {
+        let due: Vec<Schedule> = sql"SELECT id, kind, wallet_id, category_id, amount, note, freq, every, start_date, until_date, max_count, step, done, next_date, last_date FROM schedules WHERE kind = 'recurring' AND next_date <> '' AND next_date <= $today".query_as<Schedule>()?
+        if due.len() == 0 { break }
+        for s in due { post_schedule(s, s.next_date)? }
+    }
+    run_deposits(today)?
+    roll_budgets(today)?
+}
+
+/// Báo cáo của một ví tính theo loại tiền của ví đó; báo cáo Tổng (`wallet` = 0) quy hết ra đồng.
+/// `brief` bỏ số dư đầu, số dư cuối và `fx` (để bằng 0), vì muốn có chúng phải cộng lại cả sổ.
+/// `fx` là phần tài sản tăng giảm do tỷ giá và giá vàng, không nằm trong thu hay chi.
+pub fn report(from: str, to: str, wallet: i64) -> Report needs { sql.Db } fails { sql.Error, Bad } { report_of(from, to, wallet, false)? }
+
+pub fn report_of(from: str, to: str, wallet: i64, brief: bool) -> Report needs { sql.Db } fails { sql.Error, Bad } {
+    let scope: sql.Query = sql"(w.id = $wallet OR ($wallet = 0 AND w.include_total = 1 AND w.archived = 0))"
+    let n: sql.Query = if wallet == 0 { sql"t.vnd" } else { sql"t.amount" }
+    let flows: Flows = sql"SELECT coalesce(sum(CASE WHEN c.kind = 'income' AND t.exclude = 0 THEN $n ELSE 0 END), 0) AS income, coalesce(sum(CASE WHEN c.kind = 'expense' AND t.exclude = 0 THEN $n ELSE 0 END), 0) AS expense, coalesce(sum(CASE WHEN c.special IN ('debt', 'repay') THEN $n * c.flow ELSE 0 END), 0) AS debt, coalesce(sum(CASE WHEN c.special IN ('loan', 'collect') THEN $n * c.flow ELSE 0 END), 0) AS loan, coalesce(sum(CASE WHEN c.kind <> 'debt' AND t.exclude = 1 THEN $n * c.flow ELSE 0 END), 0) AS other, coalesce(sum(CASE WHEN c.flow > 0 THEN $n ELSE 0 END), 0) AS inflow, coalesce(sum(CASE WHEN c.flow < 0 THEN $n ELSE 0 END), 0) AS outflow FROM transactions t JOIN categories c ON c.id = t.category_id JOIN wallets w ON w.id = t.wallet_id WHERE t.date >= $from AND t.date <= $to AND $scope".query_one<Flows>()?
+    let by_category: Vec<CategorySum> = sql"SELECT t.category_id, sum($n) AS total, count(*) AS count FROM transactions t JOIN categories c ON c.id = t.category_id JOIN wallets w ON w.id = t.wallet_id WHERE t.date >= $from AND t.date <= $to AND t.exclude = 0 AND c.kind <> 'debt' AND $scope GROUP BY t.category_id ORDER BY total DESC".query_as<CategorySum>()?
+    let days: Vec<DaySum> = sql"SELECT t.date, sum(CASE WHEN c.kind = 'income' THEN $n ELSE 0 END) AS income, sum(CASE WHEN c.kind = 'expense' THEN $n ELSE 0 END) AS expense FROM transactions t JOIN categories c ON c.id = t.category_id JOIN wallets w ON w.id = t.wallet_id WHERE t.date >= $from AND t.date <= $to AND t.exclude = 0 AND c.kind <> 'debt' AND $scope GROUP BY t.date ORDER BY t.date".query_as<DaySum>()?
+    if brief { return Report { opening: 0, ending: 0, fx: 0, flows, categories: by_category, days } }
+    let net: i64 = flows.inflow - flows.outflow
+    if wallet == 0 {
+        let w: Worth = total_worth(std.time.format_date(std.time.add_days(read_date(from)?, -1)), to)?
+        return Report { opening: w.first, ending: w.last, fx: w.last - w.first - net, flows, categories: by_category, days }
+    }
+    let base: i64 = sql"SELECT coalesce(sum(w.opening), 0) FROM wallets w WHERE w.id = $wallet".scalar<i64>()?
+    let before: i64 = sql"SELECT coalesce(sum(t.amount * c.flow), 0) FROM transactions t JOIN categories c ON c.id = t.category_id WHERE t.date < $from AND t.wallet_id = $wallet".scalar<i64>()?
+    Report { opening: base + before, ending: base + before + net, fx: 0, flows, categories: by_category, days }
+}

@@ -1,0 +1,231 @@
+/// Mọi thao tác của sổ, tách khỏi HTTP. Máy chủ và bản chạy trong điện thoại (`phone/`) dùng chung file
+/// này, nên hai bên luôn cùng quy tắc.
+namespace ledger
+
+@derive(std.Json, sql.Row)
+pub struct Setting { pub key: str, pub value: str }
+
+@derive(std.Json)
+pub struct Today { pub today: str }
+
+/// `due` là kỳ mà người bấm nhìn thấy, để biết kỳ đó đã được máy khác trả chưa.
+@derive(std.Json)
+pub struct Pay { pub today: str, pub due: str = "" }
+
+@derive(std.Json)
+pub struct Done { pub id: i64 }
+
+@derive(std.Json)
+pub struct Named { pub name: str }
+
+/// Mọi thứ giao diện cần, trừ danh sách giao dịch.
+@derive(std.Json)
+pub struct State {
+    pub wallets: Vec<Wallet>, pub categories: Vec<Category>, pub budgets: Vec<Budget>, pub events: Vec<Event>,
+    pub schedules: Vec<Schedule>, pub debts: Vec<Debt>, pub settings: Vec<Setting>,
+    pub deposits: Vec<Deposit>, pub prices: Vec<Rate>, pub plans: Vec<Plan>, pub notices: Vec<Notice>,
+    pub me: str, pub members: Vec<Member>, pub backup: Backup,
+}
+
+/// `on` là đã cài sao lưu; `at` là lần thành công gần nhất (giây, 0 nếu chưa có); `error` là lỗi lần gần nhất.
+@derive(std.Json)
+pub struct Backup { pub on: bool, pub at: i64, pub error: str }
+
+/// Người gọi và những gì cần báo lại cho họ.
+@derive(std.Json)
+pub struct Caller { pub who: str, pub members: Vec<Member>, pub backup: Backup }
+
+/// Một lời gọi đã tách sẵn: số thứ tự trong [[ROUTES]], hai tham số trên đường dẫn, query và nội dung JSON.
+pub struct Call { pub route: u32, pub a: str, pub b: str, pub query: str, pub body: str }
+
+/// Số thứ tự ở đây là số trong `match` bên dưới và trong `main.blood`: chỉ thêm vào cuối, không đổi chỗ.
+const ROUTES: str = r#"POST /api/sync
+GET /api/transactions
+GET /api/report
+GET /api/export.csv
+POST /api/transactions
+DELETE /api/transactions/{id}
+POST /api/transfer
+POST /api/adjust
+POST /api/wallets
+DELETE /api/wallets/{id}
+POST /api/categories
+DELETE /api/categories/{id}
+POST /api/budgets
+DELETE /api/budgets/{id}
+POST /api/events
+DELETE /api/events/{id}
+POST /api/schedules
+DELETE /api/schedules/{id}
+POST /api/schedules/{id}/post
+POST /api/settings
+DELETE /api/data
+GET /
+GET /{file}
+GET /api/history
+GET /api/snapshot
+POST /api/deposits
+DELETE /api/deposits/{id}
+POST /api/deposits/{id}/withdraw
+GET /api/rates
+POST /api/rates
+DELETE /api/rates/{unit}/{date}
+GET /api/plans/{id}
+POST /api/plans
+DELETE /api/plans/{id}
+POST /api/plans/{id}/clone
+POST /api/plan-lines
+DELETE /api/plan-lines/{id}
+POST /api/plans/{id}/fill
+GET /api/plan-guess
+POST /api/history/restore
+POST /api/notices/{id}/seen
+POST /api/ops
+POST /api/pull
+POST /api/push
+POST /api/push/drop
+POST /api/push/test
+GET /api/push/due
+POST /api/push/sent
+POST /api/push/key
+POST /api/schedules/{id}/skip"#
+
+/// Tìm route cho `method` và `path` (có thể kèm query). Chỉ dùng cho thao tác gửi từ điện thoại.
+pub fn find_call(method: str, path: str, body: str) -> Call fails { Bad } {
+    let halves: Vec<str> = path.split("?")
+    let want: Vec<str> = halves[0].split("/")
+    let query: str = if halves.len() > 1 { halves[1].clone() } else { "" }
+    let route: u32 = 0u32
+    for line in ROUTES.lines() {
+        let cells: Vec<str> = line.trim().split(" ")
+        let parts: Vec<str> = cells[1].split("/")
+        if cells[0] == method && parts.len() == want.len() && parts.len() > 2 {
+            let args: Vec<str> = []
+            let same: bool = true
+            for i in 0..parts.len() {
+                if parts[i].starts_with("{") { args.push(want[i].clone()) } else if parts[i] != want[i] { same = false }
+            }
+            if same {
+                return Call { route, a: if args.len() > 0 { args[0].clone() } else { "" }, b: if args.len() > 1 { args[1].clone() } else { "" }, query, body: body.clone() }
+            }
+        }
+        route += 1u32
+    }
+    fail Bad { msg: "Không tìm thấy" }
+}
+
+pub fn decode<T: std.Json>(c: Call) -> T fails { Bad } {
+    std.json.decode<T>(c.body) catch {
+        bad => fail Bad { msg: "Dữ liệu gửi lên không hợp lệ: ${bad.format_in(std.bytes.of_str(c.body))}" },
+    }
+}
+
+pub fn ask_for(c: Call, name: str) -> str {
+    try { std.url.query_param(c.query, name)? } catch {
+        std.NotFound {} => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+pub fn number(raw: str) -> i64 fails { Bad } {
+    if raw == "" { return 0 }
+    std.num.parse_i64(raw) catch {
+        std.Malformed { .. } => fail Bad { msg: "Mã không hợp lệ" },
+        std.Overflow => fail Bad { msg: "Mã không hợp lệ" },
+    }
+}
+
+pub fn load_state(today: str, by: Caller) -> State needs { sql.Db } fails { sql.Error, Bad } {
+    State {
+        wallets: wallets(today)?, categories: categories()?, budgets: budgets()?, events: events()?,
+        schedules: schedules()?, debts: debts()?,
+        settings: sql"SELECT key, value FROM settings".query_as<Setting>()?,
+        deposits: deposits()?, prices: latest_prices()?, plans: plans()?, notices: notices(by.who)?,
+        me: by.who.clone(), members: by.members.clone(), backup: by.backup.clone(),
+    }
+}
+
+/// Các lệnh thay đổi dữ liệu, trả về mã của mục vừa lưu. Phải chạy trọn trong một transaction.
+pub fn change(c: Call) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
+    match c.route {
+        4u32 => save_entry(decode<Entry>(c)?)?,
+        5u32 => { delete_entry(number(c.a)?)?; 0 },
+        6u32 => transfer(decode<Transfer>(c)?)?,
+        7u32 => { adjust(decode<Adjust>(c)?)?; 0 },
+        8u32 => save_wallet(decode<Wallet>(c)?)?,
+        9u32 => { delete_wallet(number(c.a)?)?; 0 },
+        10u32 => save_category(decode<Category>(c)?)?,
+        11u32 => { delete_category(number(c.a)?, number(ask_for(c, "into"))?)?; 0 },
+        12u32 => save_budget(decode<Budget>(c)?, clean_date(ask_for(c, "today"))?)?,
+        13u32 => { let b: i64 = number(c.a)?; let _ = sql"DELETE FROM budgets WHERE id = $b".exec()?; 0 },
+        14u32 => save_event(decode<Event>(c)?)?,
+        15u32 => { delete_event(number(c.a)?)?; 0 },
+        16u32 => save_schedule(decode<Schedule>(c)?, clean_date(ask_for(c, "today"))?)?,
+        17u32 => { let s: i64 = number(c.a)?; let _ = sql"DELETE FROM schedules WHERE id = $s".exec()?; 0 },
+        18u32 => { post_schedule(schedule_by(number(c.a)?)?, clean_date(decode<Pay>(c)?.today)?)?; 0 },
+        19u32 => { save_setting(decode<Setting>(c)?)?; 0 },
+        // Bảng giá, nơi nhận thông báo và danh sách thao tác đã gộp được giữ lại.
+        20u32 => {
+            for table in ["transactions", "deposits", "budgets", "events", "schedules", "settings", "wallets", "categories", "plans", "plan_lines", "notices", "merged", "pushed", "history"] {
+                let _ = sql"DELETE FROM ${sql.ident(table)}".exec()?
+            }
+            0
+        },
+        25u32 => save_deposit(decode<Deposit>(c)?, clean_date(ask_for(c, "today"))?, ask_for(c, "past") == "1")?,
+        26u32 => { delete_deposit(number(c.a)?)?; 0 },
+        27u32 => { withdraw(number(c.a)?, decode<Withdraw>(c)?)?; 0 },
+        29u32 => { save_rate(quoted(decode<Quote>(c)?)?)?; 0 },
+        30u32 => { delete_rate(c.a, c.b)?; 0 },
+        32u32 => save_plan(decode<Plan>(c)?)?,
+        33u32 => { delete_plan(number(c.a)?)?; 0 },
+        34u32 => clone_plan(number(c.a)?, decode<Named>(c)?.name)?,
+        35u32 => save_line(decode<PlanLine>(c)?)?,
+        36u32 => { let l: i64 = number(c.a)?; let _ = sql"DELETE FROM plan_lines WHERE id = $l".exec()?; 0 },
+        37u32 => { fill_plan(number(c.a)?, decode<Vec<PlanLine>>(c)?)?; 0 },
+        39u32 => { restore(decode<Version>(c)?)?; 0 },
+        40u32 => { see_notice(number(c.a)?)?; 0 },
+        43u32 => { save_push(decode<Push>(c)?)?; 0 },
+        44u32 => { drop_push(decode<Push>(c)?)?; 0 },
+        45u32 => { test_push(decode<Push>(c)?)?; 0 },
+        47u32 => { mark_sent(decode<Sent>(c)?)?; 0 },
+        48u32 => { save_setting(Setting { key: "vapid", value: decode<Setting>(c)?.value })?; 0 },
+        49u32 => { skip_schedule(schedule_by(number(c.a)?)?)?; 0 },
+        _ => fail Bad { msg: "Không tìm thấy" },
+    }
+}
+
+priv fn save_setting(s: Setting) needs { sql.Db } fails { sql.Error, Bad } {
+    // Cài đặt riêng của từng người có email trong khoá, như `default_wallet:email`.
+    if s.key.len() > 300 || s.value.len() > 200 { fail Bad { msg: "Cài đặt không hợp lệ" } }
+    // Thao tác xếp hàng từ bản app trước lược đồ 5 còn gọi khoá này là `vi:email`.
+    let key: str = if s.key.starts_with("vi:") { "default_wallet:${s.key[3..s.key.len()]}" } else { s.key.clone() }
+    let _ = sql"DELETE FROM settings WHERE key = $key".exec()?
+    if s.value != "" { let _ = sql"INSERT INTO settings(key, value) VALUES($key, ${s.value})".exec()? }
+}
+
+/// Các lệnh chỉ đọc, trả về JSON. `None` là route này không thuộc nhóm đó.
+pub fn read(c: Call) -> Option<str> needs { sql.Db } fails { sql.Error, Bad } {
+    match c.route {
+        // `of` lấy riêng các khoản của một mục, `limit` lấy vài khoản mới nhất.
+        1u32 => if ask_for(c, "of") != "" { .Some(std.json.encode(entries_of(ask_for(c, "of"), number(ask_for(c, "id"))?)?)) }
+            else if ask_for(c, "limit") != "" { .Some(std.json.encode(latest_entries(clean_date(ask_for(c, "to"))?, number(ask_for(c, "limit"))?)?)) }
+            else { .Some(std.json.encode(entries(ask_for(c, "from"), ask_for(c, "to"), number(ask_for(c, "wallet"))?)?)) },
+        2u32 => .Some(std.json.encode(report_of(clean_date(ask_for(c, "from"))?, clean_date(ask_for(c, "to"))?, number(ask_for(c, "wallet"))?, ask_for(c, "brief") == "1")?)),
+        23u32 => .Some(std.json.encode(changes(number(ask_for(c, "id"))?)?)),
+        28u32 => .Some(std.json.encode(rates(ask_for(c, "unit"))?)),
+        31u32 => .Some(std.json.encode(forecast(number(c.a)?, clean_date(ask_for(c, "today"))?)?)),
+        38u32 => .Some(std.json.encode(guess_lines(clean_date(ask_for(c, "today"))?)?)),
+        _ => .None,
+    }
+}
+
+/// Ghi những việc tới hạn của ngày `today`, nếu có.
+pub fn daily(today: str, at: i64) needs { sql.Db } fails { sql.Error, Bad } {
+    if !has_due(today)? { return }
+    sql.tx_write(|mut tx: sql.Tx| {
+        provide { sql.InTx(tx.id()) } {
+            stamp("auto", at)?
+            catch_up(today)?
+        }
+    })?
+}

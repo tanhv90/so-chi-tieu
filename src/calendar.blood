@@ -1,0 +1,60 @@
+/// Tính ngày cho ngân sách và giao dịch định kỳ. Ngày luôn ở dạng chữ `YYYY-MM-DD`,
+/// nên so sánh chuỗi cũng là so sánh thời gian.
+namespace ledger
+
+/// Lỗi do người dùng nhập sai, trả về HTTP 400 kèm lời giải thích.
+@derive(Eq, Show)
+pub struct Bad { pub msg: str }
+
+pub struct Span { pub start: str, pub end: str }
+
+/// Đọc và chuẩn hoá một ngày; chỉ nhận năm 1971–2199.
+pub fn read_date(raw: str) -> std.time.Date fails { Bad } {
+    let d: std.time.Date = std.time.parse_date(raw) catch {
+        std.Malformed { .. } => fail Bad { msg: "Ngày không hợp lệ" },
+    }
+    if d.year < 1971 || d.year > 2199 { fail Bad { msg: "Ngày không hợp lệ" } }
+    d
+}
+
+pub fn clean_date(raw: str) -> str fails { Bad } { std.time.format_date(read_date(raw)?) }
+
+/// Kỳ (tuần, tháng, quý, năm) chứa ngày `today`. Tuần bắt đầu từ thứ Hai.
+pub fn period_of(period: str, today: str) -> Span fails { Bad } {
+    let d: std.time.Date = read_date(today)?
+    if period == "week" {
+        // 1970-01-01 là thứ Năm, nên cộng 3 để thứ Hai thành 0.
+        let back: i64 = (std.time.days_from_civil(d) + 3) % 7
+        let first: std.time.Date = std.time.add_days(d, 0 - back)
+        return Span { start: std.time.format_date(first), end: std.time.format_date(std.time.add_days(first, 6)) }
+    }
+    let day_back: i64 = 1 - d.day.to_i64()
+    let month_start: std.time.Date = std.time.add_days(d, day_back)
+    let m0: i64 = d.month.to_i64() - 1
+    let back_months: i64 = 0
+    let len: i64 = 1
+    match period {
+        "month" => {},
+        "quarter" => { back_months = m0 % 3; len = 3 },
+        "year" => { back_months = m0; len = 12 },
+        _ => fail Bad { msg: "Kỳ ngân sách không hợp lệ" },
+    }
+    let first: std.time.Date = std.time.add_months(month_start, 0 - back_months)
+    let last: std.time.Date = std.time.add_days(std.time.add_months(first, len), -1)
+    Span { start: std.time.format_date(first), end: std.time.format_date(last) }
+}
+
+/// Lần lặp thứ `n` kể từ `start`. Luôn tính từ ngày gốc, nên lịch ngày 31 rơi vào 28/2 rồi
+/// quay lại 31/3 chứ không bị trôi.
+pub fn occurrence(start: str, freq: str, every: i64, n: i64) -> str fails { Bad } {
+    let d: std.time.Date = read_date(start)?
+    let steps: i64 = every * n
+    let next: std.time.Date = match freq {
+        "day" => std.time.add_days(d, steps),
+        "week" => std.time.add_days(d, steps * 7),
+        "month" => std.time.add_months(d, steps),
+        "year" => std.time.add_months(d, steps * 12),
+        _ => fail Bad { msg: "Chu kỳ lặp không hợp lệ" },
+    }
+    std.time.format_date(next)
+}

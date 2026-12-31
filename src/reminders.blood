@@ -1,0 +1,184 @@
+/// Nhắc hẹn trên điện thoại: khoản nợ tới hẹn, hoá đơn, sổ tiết kiệm đáo hạn, hạn trả thẻ tín dụng, ngân sách sắp hết. App chỉ soạn nội dung;
+/// việc mã hoá và gửi do bộ `notifier/` làm, vì cần khoá riêng và phải gọi ra ngoài.
+namespace ledger
+
+@derive(std.Json, sql.Row)
+pub struct Push { pub endpoint: str, pub p256dh: str = "", pub auth: str = "" }
+
+@derive(std.Json)
+pub struct Reminder { pub key: str, pub title: str, pub body: str, pub page: str }
+
+@derive(std.Json)
+pub struct Mail { pub id: i64, pub endpoint: str, pub p256dh: str, pub auth: str, pub items: Vec<Reminder> }
+
+/// `key` là khoá công khai đang dùng, để bộ gửi biết cần gửi lại nếu sổ vừa bị xoá trắng.
+@derive(std.Json)
+pub struct Outbox { pub key: str, pub mails: Vec<Mail> }
+
+@derive(std.Json)
+pub struct Sent { pub id: i64, pub keys: Vec<str> = [], pub gone: bool = false }
+
+@derive(sql.Row)
+priv struct PushRow { id: i64, endpoint: str, p256dh: str, auth: str, is_test: bool }
+
+/// Chỉ nhận địa chỉ của các dịch vụ thông báo đã biết, để không ai dùng máy này gọi đi nơi khác.
+pub fn push_host_ok(endpoint: str) -> bool {
+    if !endpoint.starts_with("https://") || endpoint.len() > 1000 { return false }
+    let host: str = endpoint.split("/")[2].clone()
+    host == "fcm.googleapis.com" || host == "updates.push.services.mozilla.com" || host == "web.push.apple.com" || host.ends_with(".notify.windows.com")
+}
+
+pub fn save_push(p: Push) needs { sql.Db } fails { sql.Error, Bad } {
+    if !push_host_ok(p.endpoint) { fail Bad { msg: "Trình duyệt này dùng dịch vụ thông báo chưa được hỗ trợ" } }
+    if p.p256dh.len() < 80 || p.p256dh.len() > 100 || p.auth.len() < 16 || p.auth.len() > 40 { fail Bad { msg: "Đăng ký thông báo không hợp lệ" } }
+    let _ = sql"DELETE FROM pushes WHERE endpoint = ${p.endpoint}".exec()?
+    let _ = sql"INSERT INTO pushes(id, who, endpoint, p256dh, auth, created) VALUES(${new_id()?}, (SELECT actor FROM ctx), ${p.endpoint}, ${p.p256dh}, ${p.auth}, (SELECT at FROM ctx))".exec()?
+}
+
+pub fn drop_push(p: Push) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM pushes WHERE endpoint = ${p.endpoint}".exec()?
+}
+
+pub fn test_push(p: Push) needs { sql.Db } fails { sql.Error, Bad } {
+    let n: i64 = sql"SELECT count(*) FROM pushes WHERE endpoint = ${p.endpoint}".scalar<i64>()?
+    if n == 0 { fail Bad { msg: "Máy này chưa bật nhắc hẹn" } }
+    let _ = sql"UPDATE pushes SET test = 1 WHERE endpoint = ${p.endpoint}".exec()?
+}
+
+/// 1500000 thành `1.500.000`.
+pub fn dotted(n: i64) -> str {
+    let raw: str = std.text.show(n)
+    let out: str = ""
+    for i in 0..raw.len() {
+        if i > 0 && (raw.len() - i) % 3 == 0 { out.push(".") }
+        out.push(raw[i..i + 1])
+    }
+    out
+}
+
+fn amount_text(n: i64, unit: str) -> str fails { Bad } {
+    match unit {
+        "VND" => "${dotted(n)} ₫",
+        "SJC" | "NHAN" => "${plain_amount(n, unit)?} chỉ vàng",
+        _ => if unit_scale(unit)? == 1 { "${dotted(n)} $unit" } else { "${plain_amount(n, unit)?} $unit" },
+    }
+}
+
+priv fn short_day(day: str) -> str { "${day[8..10]}/${day[5..7]}" }
+
+priv fn when_text(due: str, today: str) -> str fails { Bad } {
+    let n: i64 = days_between(today, due)?
+    if n == 0 { "hôm nay" } else if n == 1 { "ngày mai" } else if n > 1 { "ngày ${short_day(due)}, còn $n ngày" } else { "từ ${short_day(due)}, đã quá ${0 - n} ngày" }
+}
+
+/// `early` ngày trước hẹn nhắc một lần, đúng hẹn nhắc một lần. Máy chủ tắt đúng lúc đó thì nhắc bù trong 2 ngày.
+priv fn stage(due: str, early: i64, today: str) -> str fails { Bad } {
+    let left: i64 = days_between(today, due)?
+    if left > 0 && left <= early { "before" } else if left <= 0 && left >= -2 { "due" } else { "" }
+}
+
+/// Dùng tới mức này (phần trăm) thì báo ngân sách sắp hết.
+const NEAR: i64 = 80
+/// Sao kê thường chốt ít nhất chừng này ngày trước hạn trả; khoản quẹt sau đó thuộc kỳ sau.
+const GRACE: i64 = 15
+
+@derive(sql.Row)
+priv struct Card { id: i64, name: str, due_day: i64, balance: i64 }
+
+/// Hạn trả của thẻ cần nhắc hôm nay, hoặc rỗng. Xét cả tháng trước và tháng sau vì nhắc sớm và nhắc bù có thể qua tháng khác.
+priv fn card_due(day: i64, today: str) -> str fails { Bad } {
+    let d: std.time.Date = read_date(today)?
+    let months: i64 = (d.year.to_i64() - 2000) * 12 + d.month.to_i64() - 1
+    let start: str = if day < 10 { "2000-01-0$day" } else { "2000-01-$day" }
+    for i in 0..3 {
+        let due: str = occurrence(start, "month", 1, months + i.to_i64() - 1)?
+        if stage(due, 3, today)? != "" { return due }
+    }
+    ""
+}
+
+/// Phần chắc chắn phải trả ở hạn `due`: dư nợ lúc còn cách hạn [[GRACE]] ngày, trừ mọi khoản đã nộp vào thẻ từ đó tới nay.
+priv fn card_owed(id: i64, due: str, today: str) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
+    let cut: str = std.time.format_date(std.time.add_days(read_date(due)?, 0 - GRACE))
+    sql"SELECT 0 - w.opening - coalesce((SELECT sum(t.amount * c.flow) FROM transactions t JOIN categories c ON c.id = t.category_id WHERE t.wallet_id = w.id AND t.date <= $today AND (t.date <= $cut OR c.flow > 0)), 0) FROM wallets w WHERE w.id = $id".scalar<i64>()?
+}
+
+pub fn reminders(today: str) -> Vec<Reminder> needs { sql.Db } fails { sql.Error, Bad } {
+    let out: Vec<Reminder> = []
+    let hidden: bool = sql"SELECT count(*) FROM settings WHERE key = 'hide' AND value = '1'".scalar<i64>()? > 0
+    for d in debts()? {
+        if d.due == "" || d.paid >= d.amount { continue }
+        let at: str = stage(d.due, d.remind, today)?
+        if at == "" { continue }
+        let who: str = if d.person == "" { "Một khoản" } else { d.person.clone() }
+        let when: str = when_text(d.due, today)?
+        let title: str = if d.special == "loan" { "$who hẹn trả bạn $when" } else if d.person == "" { "Hẹn trả nợ $when" } else { "Hẹn trả ${d.person} $when" }
+        out.push(Reminder { key: "debt/${d.id}/${d.due}/$at", title, body: if hidden { "" } else { "Còn ${amount_text(d.amount - d.paid, wallet_unit(d.wallet_id)?)?}" }, page: "tx/${d.id}" })
+    }
+    for s in schedules()? {
+        if s.kind != "bill" || s.next_date == "" { continue }
+        let at: str = stage(s.next_date, 1, today)?
+        if at == "" { continue }
+        let name: str = if s.note == "" { category(s.category_id)?.name } else { s.note.clone() }
+        out.push(Reminder { key: "bill/${s.id}/${s.next_date}/$at", title: "Hoá đơn $name đến hạn ${when_text(s.next_date, today)?}", body: if hidden { "" } else { amount_text(s.amount, wallet_unit(s.wallet_id)?)? }, page: "bills" })
+    }
+    for d in deposits()? {
+        if d.closed_date != "" && d.closed_date != d.end_date { continue }
+        let at: str = stage(d.end_date, 1, today)?
+        if at == "" { continue }
+        let tail: str = if d.on_end == "close" { "Tiền gốc và lãi về lại ví" } else { "Sổ sẽ tự gửi tiếp, hãy kiểm tra lãi suất mới" }
+        out.push(Reminder { key: "deposit/${d.id}/${d.end_date}/$at", title: "${d.name} đáo hạn ${when_text(d.end_date, today)?}", body: tail, page: "deposit/${d.id}" })
+    }
+    let cards: Vec<Card> = sql"SELECT w.id, w.name, w.due_day, w.opening + coalesce((SELECT sum(t.amount * c.flow) FROM transactions t JOIN categories c ON c.id = t.category_id WHERE t.wallet_id = w.id AND t.date <= $today), 0) AS balance FROM wallets w WHERE w.kind = 'credit' AND w.archived = 0 AND w.due_day > 0 ORDER BY w.created, w.id".query_as<Card>()?
+    for w in cards {
+        if w.balance >= 0 { continue }
+        let due: str = card_due(w.due_day, today)?
+        if due == "" || card_owed(w.id, due, today)? <= 0 { continue }
+        out.push(Reminder { key: "card/${w.id}/$due/${stage(due, 3, today)?}", title: "${w.name} đến hạn trả ${when_text(due, today)?}", body: if hidden { "" } else { "Thẻ đang nợ ${dotted(0 - w.balance)} ₫" }, page: "wallet/${w.id}" })
+    }
+    for b in live_budgets(today)? {
+        if b.spent * 100 < b.amount * NEAR { continue }
+        let of: str = if b.category_id == 0 { "chung" } else { category(b.category_id)?.name }
+        let where_: str = if b.wallet_id == 0 { "" } else { " ở ví ${sql"SELECT name FROM wallets WHERE id = ${b.wallet_id}".scalar<str>()?}" }
+        let full: bool = b.spent >= b.amount
+        let state: str = if b.spent > b.amount { "đã vượt mức" } else if full { "đã hết" } else { "đã dùng ${b.spent * 100 / b.amount}%" }
+        let left: str = if full { "Đã chi ${dotted(b.spent)} ₫, mức đặt ra là ${dotted(b.amount)} ₫" } else { "Còn ${dotted(b.amount - b.spent)} ₫ tới hết ngày ${short_day(b.end_date)}" }
+        // Mức tiền nằm trong mã, nên nâng ngân sách lên rồi lại gần hết thì vẫn được báo.
+        out.push(Reminder { key: "budget/${b.id}/${b.start_date}/${b.amount}/${if full { "full" } else { "near" }}", title: "Ngân sách $of$where_ $state", body: if hidden { "" } else { left }, page: "budget/${b.id}" })
+    }
+    out
+}
+
+/// Những gì chưa gửi tới từng điện thoại.
+pub fn outbox(today: str) -> Outbox needs { sql.Db } fails { sql.Error, Bad } {
+    let key: str = sql"SELECT coalesce(max(value), '') FROM settings WHERE key = 'vapid'".scalar<str>()?
+    let subs: Vec<PushRow> = sql"SELECT id, endpoint, p256dh, auth, test AS is_test FROM pushes".query_as<PushRow>()?
+    let mails: Vec<Mail> = []
+    if subs.len() == 0 { return Outbox { key, mails } }
+    let all: Vec<Reminder> = reminders(today)?
+    for s in subs {
+        let items: Vec<Reminder> = []
+        if s.is_test { items.push(Reminder { key: "test", title: "Nhắc hẹn đã bật", body: "Máy này sẽ báo khi có khoản tới hạn hoặc ngân sách sắp hết.", page: "" }) }
+        for r in all {
+            // Đã báo hết ngân sách rồi thì khỏi báo sắp hết, khi xoá bớt một khoản làm số đã chi tụt xuống.
+            let past: str = if r.key.ends_with("/near") { "${r.key[0..r.key.len() - 5]}/full" } else { r.key.clone() }
+            let done: i64 = sql"SELECT count(*) FROM pushed WHERE key IN (${r.key}, $past) AND push_id = ${s.id}".scalar<i64>()?
+            if done == 0 { items.push(r.clone()) }
+        }
+        if items.len() > 0 { mails.push(Mail { id: s.id, endpoint: s.endpoint.clone(), p256dh: s.p256dh.clone(), auth: s.auth.clone(), items }) }
+    }
+    Outbox { key, mails }
+}
+
+pub fn mark_sent(s: Sent) needs { sql.Db } fails { sql.Error } {
+    if s.gone {
+        let _ = sql"DELETE FROM pushes WHERE id = ${s.id}".exec()?
+        let _ = sql"DELETE FROM pushed WHERE push_id = ${s.id}".exec()?
+        return
+    }
+    for k in s.keys {
+        if k == "test" { let _ = sql"UPDATE pushes SET test = 0 WHERE id = ${s.id}".exec()?; continue }
+        let _ = sql"DELETE FROM pushed WHERE key = $k AND push_id = ${s.id}".exec()?
+        let _ = sql"INSERT INTO pushed(key, push_id) VALUES($k, ${s.id})".exec()?
+    }
+}

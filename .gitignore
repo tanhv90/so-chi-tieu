@@ -1,0 +1,9 @@
+.blood/
+*.db
+*.db-*
+.env
+.env.*
+!.env.example
+*.wasm
+*.wasm.gz
+node_modules/

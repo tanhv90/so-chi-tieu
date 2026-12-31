@@ -1,0 +1,36 @@
+/// Ai được vào sổ. HTTPS và việc chứng minh danh tính do Tailscale Serve lo: nó xoá các header
+/// `Tailscale-User-*` do người gọi tự gắn rồi điền lại tài khoản thật. Vì vậy cổng của app chỉ
+/// được mở trên chính máy này; nếu không, ai cũng tự khai tên được.
+namespace ledger
+
+@derive(std.Json)
+pub struct Member { pub email: str, pub name: str }
+
+/// Đọc `MEMBERS`, dạng `a@example.com=Tên A, b@example.com=Tên B`.
+pub fn read_members(raw: str) -> Vec<Member> fails { Bad } {
+    let out: Vec<Member> = []
+    for part in raw.split(",") {
+        let item: str = part.trim()
+        if item == "" { continue }
+        let cells: Vec<str> = item.split("=")
+        if cells.len() != 2 { fail Bad { msg: "MEMBERS sai ở \"$item\", cần dạng email=Tên" } }
+        let email: str = cells[0].trim().lower()
+        let name: str = cells[1].trim()
+        if email == "" || name == "" { fail Bad { msg: "MEMBERS thiếu email hoặc tên ở \"$item\"" } }
+        out.push(Member { email, name })
+    }
+    out
+}
+
+/// Trả về email thành viên, `local` nếu mở ngay trên máy chủ, hoặc `None` nếu không được vào.
+/// Yêu cầu đi qua proxy luôn có `X-Forwarded-For`, nên máy khác không giả làm `local` được. Kiểm tra
+/// `Host` để trang web lạ không mượn trình duyệt trên máy này mà đọc sổ (DNS rebinding).
+pub fn identify(login: str, forwarded: bool, host: str, members: [Member]) -> Option<str> {
+    if login != "" {
+        let email: str = login.lower()
+        for m in members { if m.email == email { return .Some(email) } }
+        return .None
+    }
+    let name: str = host.split(":")[0]
+    if !forwarded && (name == "localhost" || name == "127.0.0.1") { .Some("local") } else { .None }
+}

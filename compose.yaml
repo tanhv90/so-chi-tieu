@@ -1,0 +1,53 @@
+name: so-chi-tieu
+services:
+  app:
+    build: .
+    image: so-chi-tieu
+    # Phải giữ 127.0.0.1: app tin tên người dùng do Tailscale trên máy này gắn vào. Mở cổng ra mạng thì ai cũng tự khai tên được.
+    ports: ["127.0.0.1:${APP_PORT:-3000}:3000"]
+    environment:
+      MEMBERS: ${MEMBERS:-}
+    volumes: ["data:/data", "status:/backup:ro"]
+    restart: unless-stopped
+  prices:
+    # Lấy tỷ giá và giá vàng; tắt cũng được, khi đó nhập giá tay trong app.
+    build: prices
+    image: so-chi-tieu-prices
+    depends_on: [app]
+    restart: unless-stopped
+  notifier:
+    # Gửi thông báo tới điện thoại khi có khoản tới hạn hoặc ngân sách sắp hết. Nội dung được mã hoá trước khi qua Google.
+    build: notifier
+    image: so-chi-tieu-notifier
+    depends_on: [app]
+    volumes: ["keys:/keys"]
+    restart: unless-stopped
+  ai:
+    # Tách câu nói thành từng khoản bằng Claude. Chưa có khoá trong .env.d/claude.key thì app báo chưa dùng được, mọi thứ khác vẫn chạy.
+    build: ai
+    image: so-chi-tieu-ai
+    # Giữ 127.0.0.1 vì cùng lý do với app. Tailscale Serve đưa riêng đường dẫn /ai về cổng này.
+    ports: ["127.0.0.1:${AI_PORT:-3001}:3000"]
+    environment:
+      MEMBERS: ${MEMBERS:-}
+    volumes: ["./.env.d:/keys:ro"]
+    restart: unless-stopped
+  backup:
+    # Chỉ chạy khi .env có COMPOSE_PROFILES=backup
+    profiles: [backup]
+    build: backup
+    image: so-chi-tieu-backup
+    environment:
+      TZ: Asia/Ho_Chi_Minh
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:-}
+      R2_BUCKET: ${R2_BUCKET:-}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
+      BACKUP_PASSWORD: ${BACKUP_PASSWORD:-}
+      BACKUP_REPO: ${BACKUP_REPO:-}
+    volumes: ["status:/status"]
+    restart: unless-stopped
+volumes:
+  data:
+  keys:
+  status:

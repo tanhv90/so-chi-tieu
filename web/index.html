@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Sổ chi tiêu</title>
+<meta name="theme-color" content="#2db84d">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+<script>document.documentElement.dataset.theme = localStorage.theme || ''</script>
+<script>
+// Điện thoại luôn dùng bố cục một cột. Chrome Android ở chế độ "Trang web cho máy tính" bỏ qua thẻ viewport
+// và dựng trang rộng cỡ 980px, nên phóng lại cho vừa màn hình.
+function fit() {
+  const root = document.documentElement, wide = innerWidth / screen.width
+  const phone = navigator.maxTouchPoints > 0 && Math.min(screen.width, screen.height) < 600
+  root.style.zoom = phone && screen.width < 600 && wide > 1.2 ? wide : ''
+  root.classList.toggle('pc', !phone && innerWidth >= 760)
+}
+fit()
+addEventListener('resize', fit)
+// App chưa chạy lên được thì nói rõ, thay vì để màn hình trắng. `started` do app.js đặt khi đã vẽ xong.
+function lost(text) {
+  const el = document.getElementById('boot')
+  if (!window.started && el) el.innerHTML = '<p>' + text + '</p><button class="btn" onclick="location.reload()">Thử lại</button>'
+}
+addEventListener('error', e => {
+  if (e.target.tagName === 'SCRIPT') lost('Trình duyệt này không tải được app. Hãy mở địa chỉ này bằng Chrome.')
+  else if (e.error) lost('App gặp lỗi khi mở: ' + e.message)
+}, true)
+setTimeout(() => lost('Mở lâu hơn bình thường, đang ở bước ' + (window.bootStep || 'tải app') + '.' + (window.bootStep === 'tải sổ từ máy tính' ? ' Máy này chưa có bản sổ để dùng khi mất mạng, hãy kiểm tra mạng và Tailscale.' : '')), 12000)
+</script>
+</head>
+<body>
+<div id="app">
+  <main id="tab"><div id="boot" class="empty"><p>Đang mở sổ…</p></div></main>
+  <button id="net" hidden></button>
+  <button id="cam" aria-label="Nhập từ ảnh hoá đơn, chuyển khoản" hidden></button>
+  <button id="mic" aria-label="Nhập bằng giọng nói" hidden></button>
+  <nav id="nav" aria-label="Điều hướng chính"></nav>
+  <div id="pages"></div>
+  <div id="toast" role="status"></div>
+</div>
+<script>
+// Hiện lại hình của lần mở trước trong lúc nạp sổ. Mọi chữ trong đó đã được app.js thoát ký tự khi vẽ.
+try {
+  const [tab, nav] = JSON.parse(localStorage.snapshot), el = document.getElementById('tab'), old = document.createElement('div')
+  old.innerHTML = tab; old.inert = true
+  document.getElementById('nav').innerHTML = nav; document.getElementById('nav').inert = true
+  document.getElementById('boot').className = 'opening'
+  el.append(old)
+} catch { /* chưa có hình nào */ }
+</script>
+<dialog id="sheet"></dialog>
+<noscript>App cần JavaScript để chạy.</noscript>
+<script src="/currencies.js"></script>
+<script src="/store.js"></script>
+<script src="/quick-entry.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

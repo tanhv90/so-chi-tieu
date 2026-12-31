@@ -1,0 +1,212 @@
+/// Dự toán năm: bảng thu chi dự kiến 12 tháng, tách hẳn khỏi sổ thật. Không có gì ở đây ghi vào ví.
+/// Tháng ở dạng chữ `YYYY-MM`, nên so sánh chuỗi cũng là so sánh thời gian.
+namespace ledger
+
+/// Một kịch bản: 12 tháng kể từ `start`, bắt đầu với `opening` đồng.
+@derive(std.Json, sql.Row)
+pub struct Plan { pub id: i64 = 0, pub name: str, pub start: str, pub opening: i64 = 0 }
+
+@derive(std.Json)
+pub struct Cell { pub month: str, pub amount: i64 }
+
+/// `every`: `month`, `quarter`, `year` hoặc `once`, tính từ `from_month`. `cells` là số riêng của từng tháng.
+@derive(std.Json)
+pub struct PlanLine {
+    pub id: i64 = 0, pub plan_id: i64, pub name: str, pub flow: i64, pub amount: i64, pub every: str = "month",
+    pub from_month: str, pub to_month: str = "", pub cells: Vec<Cell> = [],
+}
+
+@derive(sql.Row)
+priv struct LineRow {
+    id: i64, plan_id: i64, name: str, flow: i64, amount: i64, every: str, from_month: str, to_month: str, cells: str,
+}
+
+/// `total` là số dư cộng dồn đến hết tháng. `known` là tháng đã có số thật để so sánh.
+@derive(std.Json)
+pub struct PlanMonth {
+    pub month: str, pub income: i64, pub expense: i64, pub total: i64,
+    pub known: bool, pub real_income: i64, pub real_expense: i64,
+}
+
+@derive(std.Json)
+pub struct PlanRow { pub line: PlanLine, pub values: Vec<i64>, pub sum: i64 }
+
+@derive(std.Json)
+pub struct Forecast { pub plan: Plan, pub rows: Vec<PlanRow>, pub months: Vec<PlanMonth>, pub income: i64, pub expense: i64 }
+
+@derive(std.Json)
+pub struct Guess { pub name: str, pub flow: i64, pub amount: i64 }
+
+/// Số thứ tự của tháng, để cộng trừ được.
+pub fn month_no(raw: str) -> i64 fails { Bad } {
+    if raw.len() != 7 { fail Bad { msg: "Tháng không hợp lệ" } }
+    let d: std.time.Date = read_date("$raw-01")?
+    d.year.to_i64() * 12 + d.month.to_i64() - 1
+}
+
+pub fn month_name(n: i64) -> str {
+    let m: i64 = n % 12 + 1
+    if m < 10 { "${n / 12}-0$m" } else { "${n / 12}-$m" }
+}
+
+pub fn plans() -> Vec<Plan> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, start, opening FROM plans ORDER BY created, id".query_as<Plan>()?
+}
+
+fn plan_by(id: i64) -> Plan needs { sql.Db } fails { sql.Error, Bad } {
+    sql"SELECT id, name, start, opening FROM plans WHERE id = $id".query_opt<Plan>()? ?? fail Bad { msg: "Dự toán không còn tồn tại" }
+}
+
+pub fn save_plan(p: Plan) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
+    let name: str = check_name(p.name)?
+    let start: str = month_name(month_no(p.start)?)
+    if p.opening > MAX_AMOUNT || p.opening < 0 - MAX_AMOUNT { fail Bad { msg: "Số tiền quá lớn" } }
+    if p.id == 0 {
+        return sql"INSERT INTO plans(id, name, start, opening, created) VALUES(${new_id()?}, $name, $start, ${p.opening}, (SELECT at FROM ctx)) RETURNING id".scalar<i64>()?
+    }
+    let _ = plan_by(p.id)?
+    let _ = sql"UPDATE plans SET name = $name, start = $start, opening = ${p.opening} WHERE id = ${p.id}".exec()?
+    p.id
+}
+
+pub fn delete_plan(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM plan_lines WHERE plan_id = $id".exec()?
+    let _ = sql"DELETE FROM plans WHERE id = $id".exec()?
+}
+
+pub fn plan_lines(plan: i64) -> Vec<PlanLine> needs { sql.Db } fails { sql.Error, Bad } {
+    let rows: Vec<LineRow> = sql"SELECT id, plan_id, name, flow, amount, every, from_month, to_month, cells FROM plan_lines WHERE plan_id = $plan ORDER BY flow DESC, created, id".query_as<LineRow>()?
+    let out: Vec<PlanLine> = []
+    for r in rows {
+        let cells: Vec<Cell> = std.json.decode<Vec<Cell>>(r.cells) catch { _ => fail Bad { msg: "Dòng dự toán bị hỏng" } }
+        out.push(PlanLine { id: r.id, plan_id: r.plan_id, name: r.name.clone(), flow: r.flow, amount: r.amount, every: r.every.clone(), from_month: r.from_month.clone(), to_month: r.to_month.clone(), cells })
+    }
+    out
+}
+
+pub fn save_line(l: PlanLine) -> i64 needs { sql.Db } fails { sql.Error, Bad } { put_line(l, 0)? }
+
+/// `order` giữ thứ tự khi thêm nhiều dòng trong cùng một lúc.
+priv fn put_line(l: PlanLine, order: i64) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
+    let _ = plan_by(l.plan_id)?
+    let name: str = check_name(l.name)?
+    if l.flow != 1 && l.flow != -1 { fail Bad { msg: "Chọn khoản thu hoặc khoản chi" } }
+    if l.amount < 0 || l.amount > MAX_AMOUNT { fail Bad { msg: "Số tiền không hợp lệ" } }
+    if l.every != "month" && l.every != "quarter" && l.every != "year" && l.every != "once" { fail Bad { msg: "Chu kỳ lặp không hợp lệ" } }
+    let from: str = month_name(month_no(l.from_month)?)
+    let to: str = if l.to_month == "" { "" } else { month_name(month_no(l.to_month)?) }
+    if to != "" && to < from { fail Bad { msg: "Tháng kết thúc phải sau tháng bắt đầu" } }
+    if l.cells.len() > 120 { fail Bad { msg: "Quá nhiều tháng được sửa riêng" } }
+    let cells: Vec<Cell> = []
+    for c in l.cells {
+        if c.amount < 0 || c.amount > MAX_AMOUNT { fail Bad { msg: "Số tiền không hợp lệ" } }
+        cells.push(Cell { month: month_name(month_no(c.month)?), amount: c.amount })
+    }
+    if l.amount == 0 && cells.len() == 0 { fail Bad { msg: "Số tiền phải lớn hơn 0" } }
+    let packed: str = std.json.encode(cells)
+    if l.id == 0 {
+        return sql"INSERT INTO plan_lines(id, plan_id, name, flow, amount, every, from_month, to_month, cells, created) VALUES(${new_id()?}, ${l.plan_id}, $name, ${l.flow}, ${l.amount}, ${l.every}, $from, $to, $packed, (SELECT at + $order FROM ctx)) RETURNING id".scalar<i64>()?
+    }
+    let _ = sql"UPDATE plan_lines SET name = $name, flow = ${l.flow}, amount = ${l.amount}, every = ${l.every}, from_month = $from, to_month = $to, cells = $packed WHERE id = ${l.id}".exec()?
+    l.id
+}
+
+/// Thêm nhiều dòng một lúc, dùng khi điền sẵn từ mức chi thật.
+pub fn fill_plan(plan: i64, lines: Vec<PlanLine>) needs { sql.Db } fails { sql.Error, Bad } {
+    if lines.len() > 100 { fail Bad { msg: "Quá nhiều dòng" } }
+    for i in 0..lines.len() {
+        let one: PlanLine = lines[i].clone()
+        one.id = 0
+        one.plan_id = plan
+        let _ = put_line(one, i.to_i64())?
+    }
+}
+
+pub fn clone_plan(id: i64, name: str) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
+    let old: Plan = plan_by(id)?
+    let made: i64 = save_plan(Plan { id: 0, name: name.clone(), start: old.start, opening: old.opening })?
+    fill_plan(made, plan_lines(id)?)?
+    made
+}
+
+/// Số tiền của một dòng trong tháng thứ `n`.
+priv fn value_in(l: PlanLine, n: i64) -> i64 fails { Bad } {
+    let month: str = month_name(n)
+    for c in l.cells { if c.month == month { return c.amount } }
+    let gone: i64 = n - month_no(l.from_month)?
+    if gone < 0 || (l.to_month != "" && month > l.to_month) { return 0 }
+    let hit: bool = match l.every {
+        "month" => true,
+        "quarter" => gone % 3 == 0,
+        "year" => gone % 12 == 0,
+        _ => gone == 0,
+    }
+    if hit { l.amount } else { 0 }
+}
+
+priv fn month_end(n: i64) -> str fails { Bad } {
+    std.time.format_date(std.time.add_days(read_date("${month_name(n + 1)}-01")?, -1))
+}
+
+pub fn forecast(id: i64, today: str) -> Forecast needs { sql.Db } fails { sql.Error, Bad } {
+    let plan: Plan = plan_by(id)?
+    let first: i64 = month_no(plan.start)?
+    let rows: Vec<PlanRow> = []
+    for l in plan_lines(id)? {
+        let values: Vec<i64> = []
+        let sum: i64 = 0
+        for i in 0..12 {
+            let v: i64 = value_in(l, first + i.to_i64())?
+            values.push(v)
+            sum += v
+        }
+        rows.push(PlanRow { line: l.clone(), values, sum })
+    }
+    let months: Vec<PlanMonth> = []
+    let total: i64 = plan.opening
+    let income: i64 = 0
+    let expense: i64 = 0
+    for i in 0..12 {
+        let no: i64 = first + i.to_i64()
+        let m: PlanMonth = PlanMonth { month: month_name(no), income: 0, expense: 0, total: 0, known: false, real_income: 0, real_expense: 0 }
+        for r in rows { if r.line.flow > 0 { m.income += r.values[i] } else { m.expense += r.values[i] } }
+        total += m.income - m.expense
+        income += m.income
+        expense += m.expense
+        m.total = total
+        // Chỉ đọc sổ thật để so sánh, không ghi gì.
+        if "${m.month}-01" <= today {
+            let real: Flows = report_of("${m.month}-01", month_end(no)?, 0, true)?.flows
+            m.known = true
+            m.real_income = real.income
+            m.real_expense = real.expense
+        }
+        months.push(m)
+    }
+    Forecast { plan, rows, months, income, expense }
+}
+
+/// Mức thu chi trung bình mỗi tháng theo nhóm lớn, lấy từ tối đa 3 tháng trọn gần nhất.
+pub fn guess_lines(today: str) -> Vec<Guess> needs { sql.Db } fails { sql.Error, Bad } {
+    let now: i64 = month_no(today[0..7])?
+    let oldest: str = sql"SELECT coalesce(min(date), '') FROM transactions".scalar<str>()?
+    if oldest == "" { return [] }
+    let first: i64 = month_no(oldest[0..7])?
+    let from: i64 = if first > now - 3 { first } else { now - 3 }
+    if from >= now { return [] }
+    let sums: Vec<CategorySum> = []
+    for s in report_of("${month_name(from)}-01", month_end(now - 1)?, 0, true)?.categories {
+        let c: Category = category(s.category_id)?
+        let top: i64 = if c.parent_id == 0 { c.id } else { c.parent_id }
+        let at: Option<u64> = sums.find_index { x => x.category_id == top }
+        if at is .Some(i) { sums[i].total += s.total } else { sums.push(CategorySum { category_id: top, total: s.total, count: 0 }) }
+    }
+    let out: Vec<Guess> = []
+    for s in sums {
+        let c: Category = category(s.category_id)?
+        let each: i64 = s.total / (now - from)
+        let round: i64 = if each >= 100_000 { (each + 5_000) / 10_000 * 10_000 } else { each }
+        if round > 0 { out.push(Guess { name: c.name, flow: c.flow, amount: round }) }
+    }
+    out
+}

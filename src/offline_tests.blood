@@ -1,0 +1,520 @@
+/// Sổ nợ, dự toán, nhắc hẹn, và mọi tình huống hai điện thoại cùng ghi khi mất mạng.
+namespace ledger
+
+const D: str = "2026-03-15"
+/// 15/3/2026, 10 giờ sáng giờ Việt Nam.
+const NOW: i64 = 1_773_543_600_000
+
+/// Thao tác từ điện thoại `device`, ghi lúc `NOW + at`, khi máy đã thấy sổ tới `base`.
+fn send(device: str, id: i64, at: i64, base: i64, method: str, path: str, body: str) -> str needs { sql.Db } fails { sql.Error } {
+    let who: str = if device == "A" { "chong" } else { "vo" }
+    apply_op(Op { id, method: method.clone(), path: path.clone(), body: body.clone(), at: NOW + at, day: D, base }, device, who, NOW + 3_600_000)?
+}
+
+fn rev() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT rev FROM ctx".scalar<i64>()? }
+
+fn count(tbl: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM ${sql.ident(tbl)}".scalar<i64>()? }
+
+fn money_in(id: i64) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
+    for w in wallets("2026-12-31")? { if w.id == id { return w.balance } }
+    -1
+}
+
+fn body_of(e: Entry) -> str { std.json.encode(e) }
+
+fn a_wallet() -> i64 needs { sql.Db } fails { sql.Error, Bad } {
+    save_wallet(Wallet { name: "Chung", icon: "wallet", color: "#2db84d", opening: 1_000_000 })?
+}
+
+fn food() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT id FROM categories WHERE name = 'Ăn uống'".scalar<i64>()? }
+
+test "số điện thoại về cùng một dạng" {
+    assert clean_phone("+84 912 345 678")? == "0912345678" && clean_phone("0912-345.678")? == "0912345678"
+    assert clean_phone("84912345678")? == "0912345678" && clean_phone("")? == "" && clean_phone("113")? == "113"
+    assert try { let _ = clean_phone("12")?; false } catch { Bad { .. } => true }
+}
+
+test "hẹn trả nợ: chỉ khoản nợ mới có, và nhắc đúng ngày" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = a_wallet()?
+        let loan = save_entry(Entry { wallet_id: w, category_id: special_id("loan")?, amount: 500_000, date: D, person: "Minh", phone: "+84912345678", due: "2026-04-10", remind: 3 })?
+        let d = debts()?[0]
+        assert d.phone == "0912345678" && d.due == "2026-04-10" && d.remind == 3
+        let meal = save_entry(Entry { wallet_id: w, category_id: food()?, amount: 1, date: D, due: "2026-04-10", remind: 3 })?
+        assert entry(meal)?.due == "" && entry(meal)?.remind == 0
+        assert try { let _ = save_entry(Entry { wallet_id: w, category_id: special_id("loan")?, amount: 5, date: D, due: "2026-03-01" })?; false } catch { Bad { .. } => true, _ => false }
+        assert reminders("2026-04-06")?.len() == 0
+        let early = reminders("2026-04-07")?
+        assert early.len() == 1 && early[0].title == "Minh hẹn trả bạn ngày 10/04, còn 3 ngày" && early[0].body == "Còn 500.000 ₫"
+        let now = reminders("2026-04-10")?
+        assert now[0].title == "Minh hẹn trả bạn hôm nay" && now[0].key != early[0].key
+        assert reminders("2026-04-12")?.len() == 1 && reminders("2026-04-13")?.len() == 0
+        // Trả hết thì thôi nhắc.
+        let _ = save_entry(Entry { wallet_id: w, category_id: special_id("collect")?, amount: 500_000, date: D, ref_id: loan })?
+        assert reminders("2026-04-10")?.len() == 0
+    }
+}
+
+test "hộp thư gửi mỗi lời nhắc một lần cho từng máy" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = a_wallet()?
+        let _ = save_schedule(Schedule { kind: "bill", wallet_id: w, category_id: food()?, amount: 120_000, note: "Tiền nước", freq: "month", start_date: "2026-02-15" }, "2026-03-01")?
+        let p256: str = "B".repeat(87)
+        assert try { save_push(Push { endpoint: "https://la.example/x", p256dh: p256.clone(), auth: "a".repeat(22) })?; false } catch { Bad { .. } => true, _ => false }
+        assert !push_host_ok("https://fcm.googleapis.com.la.example/x") && !push_host_ok("http://fcm.googleapis.com/x") && !push_host_ok("https://la@fcm.googleapis.com/x")
+        save_push(Push { endpoint: "https://fcm.googleapis.com/fcm/send/1", p256dh: p256.clone(), auth: "a".repeat(22) })?
+        assert outbox("2026-03-10")?.mails.len() == 0
+        let box = outbox("2026-03-14")?
+        assert box.mails.len() == 1 && box.mails[0].items[0].title == "Hoá đơn Tiền nước đến hạn ngày mai" && box.mails[0].items[0].body == "120.000 ₫"
+        mark_sent(Sent { id: box.mails[0].id, keys: [box.mails[0].items[0].key.clone()] })?
+        assert outbox("2026-03-14")?.mails.len() == 0 && outbox("2026-03-15")?.mails.len() == 1
+        test_push(Push { endpoint: "https://fcm.googleapis.com/fcm/send/1" })?
+        assert outbox("2026-03-10")?.mails[0].items[0].key == "test"
+        mark_sent(Sent { id: box.mails[0].id, gone: true })?
+        assert count("pushes")? == 0 && count("pushed")? == 0
+    }
+}
+
+fn titles(day: str) -> str needs { sql.Db } fails { sql.Error, Bad } {
+    let out: str = ""
+    for r in reminders(day)? { out.push("${r.title}|${r.body}|${r.page.split("/")[0]};") }
+    out
+}
+
+test "nhắc hạn trả thẻ tín dụng: chỉ khi còn nợ của kỳ sao kê" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let bank = a_wallet()?
+        let card = save_wallet(Wallet { name: "Thẻ", icon: "wallet", color: "#2db84d", kind: "credit", credit_limit: 9_000_000, due_day: 31 })?
+        let _ = save_entry(Entry { wallet_id: card, category_id: food()?, amount: 300_000, date: "2026-04-10" })?
+        // Tháng 4 không có ngày 31 nên hạn là 30/4.
+        assert titles("2026-04-26")? == ""
+        assert titles("2026-04-27")? == "Thẻ đến hạn trả ngày 30/04, còn 3 ngày|Thẻ đang nợ 300.000 ₫|wallet;"
+        assert reminders("2026-04-27")?[0].key == reminders("2026-04-29")?[0].key && reminders("2026-04-30")?[0].key != reminders("2026-04-29")?[0].key
+        // Nhắc bù sang tháng sau, quá 2 ngày thì thôi.
+        assert titles("2026-05-02")? == "Thẻ đến hạn trả từ 30/04, đã quá 2 ngày|Thẻ đang nợ 300.000 ₫|wallet;" && titles("2026-05-03")? == ""
+        // Trả một phần thì vẫn nhắc. Trả đủ kỳ sao kê thì thôi, dù đã quẹt thêm khoản mới.
+        let _ = save_entry(Entry { wallet_id: card, category_id: food()?, amount: 50_000, date: "2026-04-25" })?
+        let _ = transfer(Transfer { from: bank, to: card, amount: 100_000, date: "2026-04-26" })?
+        assert titles("2026-04-30")? == "Thẻ đến hạn trả hôm nay|Thẻ đang nợ 250.000 ₫|wallet;"
+        let _ = transfer(Transfer { from: bank, to: card, amount: 200_000, date: "2026-04-28" })?
+        assert titles("2026-04-30")? == "" && titles("2026-05-29")? == "Thẻ đến hạn trả ngày 31/05, còn 2 ngày|Thẻ đang nợ 50.000 ₫|wallet;"
+        // Hạn đầu tháng thì nhắc sớm từ cuối tháng trước, qua cả năm mới.
+        let _ = save_wallet(Wallet { id: card, name: "Thẻ", icon: "wallet", color: "#2db84d", kind: "credit", credit_limit: 9_000_000, due_day: 1 })?
+        assert titles("2026-12-31")? == "Thẻ đến hạn trả ngày mai|Thẻ đang nợ 50.000 ₫|wallet;"
+        let _ = save_wallet(Wallet { id: card, name: "Thẻ", icon: "wallet", color: "#2db84d", kind: "credit", credit_limit: 9_000_000 })?
+        assert titles("2026-12-31")? == ""
+    }
+}
+
+test "báo ngân sách sắp hết một lần, vượt một lần" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = a_wallet()?
+        let b = save_budget(Budget { category_id: food()?, amount: 100_000, period: "month", repeats: true }, D)?
+        save_push(Push { endpoint: "https://fcm.googleapis.com/fcm/send/1", p256dh: "B".repeat(87), auth: "a".repeat(22) })?
+        let _ = save_entry(Entry { wallet_id: w, category_id: food()?, amount: 79_999, date: D })?
+        assert outbox(D)?.mails.len() == 0
+        let small = save_entry(Entry { wallet_id: w, category_id: food()?, amount: 5_001, date: D })?
+        assert titles(D)? == "Ngân sách Ăn uống đã dùng 85%|Còn 15.000 ₫ tới hết ngày 31/03|budget;"
+        let near = outbox(D)?.mails[0]
+        mark_sent(Sent { id: near.id, keys: [near.items[0].key.clone()] })?
+        assert outbox(D)?.mails.len() == 0
+        let big = save_entry(Entry { wallet_id: w, category_id: food()?, amount: 15_000, date: D })?
+        assert titles(D)? == "Ngân sách Ăn uống đã hết|Đã chi 100.000 ₫, mức đặt ra là 100.000 ₫|budget;"
+        let _ = save_entry(Entry { id: big, wallet_id: w, category_id: food()?, amount: 30_000, date: D })?
+        assert titles(D)? == "Ngân sách Ăn uống đã vượt mức|Đã chi 115.000 ₫, mức đặt ra là 100.000 ₫|budget;"
+        let over = outbox(D)?.mails[0]
+        mark_sent(Sent { id: over.id, keys: [over.items[0].key.clone()] })?
+        // Tụt xuống dưới mức rồi thì không báo lùi lại "sắp hết". Kỳ sau tính lại từ đầu.
+        delete_entry(big)?
+        assert reminders(D)?.len() == 1 && outbox(D)?.mails.len() == 0
+        delete_entry(small)?
+        assert reminders(D)?.len() == 0 && reminders("2026-04-01")?.len() == 0
+        // Hạ mức xuống thì báo theo mức mới.
+        let _ = save_budget(Budget { id: b, category_id: food()?, amount: 90_000, period: "month", repeats: true }, D)?
+        assert outbox(D)?.mails[0].items[0].title == "Ngân sách Ăn uống đã dùng 88%"
+    }
+}
+
+test "dự toán năm: dư 79 triệu, tháng 2 âm 8 triệu bù bằng khoản dư tháng 1" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = a_wallet()?
+        let _ = save_entry(Entry { wallet_id: w, category_id: food()?, amount: 30_000, date: "2027-01-05" })?
+        let before = std.json.encode(wallets("2027-12-31")?)
+        let p = save_plan(Plan { name: "Năm 2027", start: "2027-01" })?
+        fill_plan(p, [
+            PlanLine { plan_id: p, name: "Lương", flow: 1, amount: 20_000_000, from_month: "2027-01" },
+            PlanLine { plan_id: p, name: "Thưởng", flow: 1, amount: 10_000_000, every: "once", from_month: "2027-01" },
+            PlanLine { plan_id: p, name: "Ăn uống", flow: -1, amount: 6_000_000, from_month: "2027-01" },
+            PlanLine { plan_id: p, name: "Nhà và hoá đơn", flow: -1, amount: 7_000_000, from_month: "2027-01" },
+            PlanLine { plan_id: p, name: "Du lịch", flow: -1, amount: 15_000_000, every: "once", from_month: "2027-02" },
+        ])?
+        let f = forecast(p, "2027-02-10")?
+        assert f.income - f.expense == 79_000_000
+        assert f.months[0].income - f.months[0].expense == 17_000_000
+        assert f.months[1].income - f.months[1].expense == -8_000_000
+        assert f.months[1].total == 9_000_000 && f.months[11].total == 79_000_000
+        // So với thực tế chỉ đọc sổ; số dư thật không đổi một đồng.
+        assert f.months[0].known && f.months[0].real_expense == 30_000 && f.months[1].known && !f.months[2].known
+        assert std.json.encode(wallets("2027-12-31")?) == before && tx_count()? == 1
+        // Nhân kịch bản rồi sửa riêng một tháng: bản gốc giữ nguyên.
+        let q = clone_plan(p, "Bản tiết kiệm")?
+        let line = plan_lines(q)?[0].clone()
+        let _ = save_line(PlanLine { id: line.id, plan_id: q, name: line.name, flow: 1, amount: line.amount, from_month: "2027-01", cells: [Cell { month: "2027-06", amount: 0 }] })?
+        assert forecast(q, D)?.months[5].income == 0 && forecast(q, D)?.income == 230_000_000
+        assert forecast(p, D)?.income == 250_000_000
+        delete_plan(q)?
+        assert plans()?.len() == 1 && plan_lines(q)?.len() == 0 && plan_lines(p)?.len() == 5
+    }
+}
+
+test "dự toán: lặp theo quý, theo năm và có tháng kết thúc; điền sẵn từ mức chi thật" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = a_wallet()?
+        let p = save_plan(Plan { name: "P", start: "2026-06", opening: 100 })?
+        let _ = save_line(PlanLine { plan_id: p, name: "Quý", flow: -1, amount: 10, every: "quarter", from_month: "2026-05", to_month: "2026-12" })?
+        let _ = save_line(PlanLine { plan_id: p, name: "Năm", flow: 1, amount: 7, every: "year", from_month: "2025-08" })?
+        let f = forecast(p, "2026-01-01")?
+        assert f.expense == 20 && f.months[2].expense == 10 && f.months[5].expense == 10
+        assert f.income == 7 && f.months[2].income == 7 && f.months[11].month == "2027-05" && f.months[11].total == 87
+        assert guess_lines(D)?.len() == 0
+        for d in ["2026-01-10", "2026-02-10", "2026-03-10"] { let _ = save_entry(Entry { wallet_id: w, category_id: food()?, amount: 400_000, date: d.clone() })? }
+        let _ = save_entry(Entry { wallet_id: w, category_id: sql"SELECT id FROM categories WHERE name = 'Cà phê'".scalar<i64>()?, amount: 90_000, date: "2026-02-11" })?
+        let g = guess_lines(D)?
+        // Hai tháng trọn là 1 và 2; tháng 3 đang dở nên không tính.
+        assert g.len() == 1 && g[0].name == "Ăn uống" && g[0].amount == 450_000 && g[0].flow == -1
+    }
+}
+
+test "mất mạng: cùng tiêu một ví, gửi lại không ghi hai lần" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = a_wallet()?
+        let c = food()?
+        let b = rev()?
+        let one = body_of(Entry { wallet_id: w, category_id: c, amount: 30_000, date: D })
+        let two = body_of(Entry { wallet_id: w, category_id: c, amount: 50_000, date: D })
+        assert send("A", 901, 10, b, "POST", "/api/transactions", one)? == ""
+        assert send("B", 902, 5, b, "POST", "/api/transactions", two)? == ""
+        assert send("A", 901, 10, b, "POST", "/api/transactions", one)? == ""
+        assert tx_count()? == 2 && money_in(w)? == 920_000 && notices("chong")?.len() == 0
+        let list = entries(D, D, w)?
+        assert list[0].author == "chong" && list[1].author == "vo"
+    }
+}
+
+test "mất mạng: hai người sửa một mục thì sửa sau thắng, dù tới máy chủ trước hay sau" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = a_wallet()?
+        let c = food()?
+        for turn in [0i64, 1i64] {
+            let id = save_entry(Entry { wallet_id: w, category_id: c, amount: 10, date: D })?
+            let b = rev()?
+            let mine = body_of(Entry { id, wallet_id: w, category_id: c, amount: 111, date: D })
+            let hers = body_of(Entry { id, wallet_id: w, category_id: c, amount: 222, date: D })
+            let k = 910 + turn * 10
+            if turn == 0 {
+                assert send("A", k, 100, b, "POST", "/api/transactions", mine)? == ""
+                assert send("B", k + 1, 200, b, "POST", "/api/transactions", hers)? == ""
+            } else {
+                assert send("B", k + 1, 200, b, "POST", "/api/transactions", hers)? == ""
+                assert send("A", k, 100, b, "POST", "/api/transactions", mine)? == ""
+            }
+            assert entry(id)?.amount == 222
+            let log = changes(id)?
+            assert log.len() == 2 && (log[0].old.contains("111") || log[1].old.contains("111"))
+        }
+        // Đồng hồ máy A chậm, nhưng đã thấy bản của B rồi mới sửa: vẫn phải nhận.
+        let id = save_entry(Entry { wallet_id: w, category_id: c, amount: 10, date: D })?
+        assert send("B", 930, 500, rev()?, "POST", "/api/transactions", body_of(Entry { id, wallet_id: w, category_id: c, amount: 20, date: D }))? == ""
+        assert send("A", 931, 1, rev()?, "POST", "/api/transactions", body_of(Entry { id, wallet_id: w, category_id: c, amount: 30, date: D }))? == ""
+        assert entry(id)?.amount == 30
+    }
+}
+
+test "mất mạng: xoá thắng sửa, khôi phục được bản đã xoá và bản sửa" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = a_wallet()?
+        let c = food()?
+        for turn in [0i64, 1i64] {
+            let id = save_entry(Entry { wallet_id: w, category_id: c, amount: 10, date: D, note: "gốc" })?
+            let by = entry(id)?.author
+            let b = rev()?
+            let k = 940 + turn * 10
+            let edit = body_of(Entry { id, wallet_id: w, category_id: c, amount: 77, date: D })
+            if turn == 0 {
+                assert send("A", k, 100, b, "DELETE", "/api/transactions/$id", "")? == ""
+                assert send("B", k + 1, 200, b, "POST", "/api/transactions", edit)? == ""
+                assert notices("chong")?.len() == 1
+            } else {
+                assert send("B", k + 1, 200, b, "POST", "/api/transactions", edit)? == ""
+                assert send("A", k, 100, b, "DELETE", "/api/transactions/$id", "")? == ""
+            }
+            assert !alive("transactions", id)?
+            // Cả hai cùng xoá cũng không sao.
+            assert send("B", k + 2, 300, b, "DELETE", "/api/transactions/$id", "")? == ""
+            let log = changes(id)?
+            let gone = log.find_index { x => x.op == "delete" }
+            restore(Version { row_id: id, at: log[gone ?? 0u64].at, op: "delete" })?
+            assert entry(id)?.author == by && entry(id)?.amount == (if turn == 0 { 10 } else { 77 })
+            assert try { restore(Version { row_id: id, at: log[gone ?? 0u64].at, op: "delete" })?; false } catch { Bad { .. } => true, _ => false }
+            if turn == 0 {
+                restore(Version { row_id: id, at: NOW + 200, op: "late" })?
+                assert entry(id)?.amount == 77
+            }
+        }
+    }
+}
+
+test "mất mạng: cùng trả một khoản nợ, cùng chỉnh một ví, cùng trả một hoá đơn" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = a_wallet()?
+        let debt = save_entry(Entry { wallet_id: w, category_id: special_id("debt")?, amount: 500_000, date: D, person: "Lan" })?
+        let bill = save_schedule(Schedule { kind: "bill", wallet_id: w, category_id: food()?, amount: 70_000, note: "Điện", freq: "month", start_date: "2026-02-15" }, D)?
+        let b = rev()?
+        let pay = body_of(Entry { wallet_id: w, category_id: special_id("repay")?, amount: 500_000, date: D, ref_id: debt })
+        assert send("A", 960, 1, b, "POST", "/api/transactions", pay)? == ""
+        assert notices("vo")?.len() == 0
+        assert send("B", 961, 2, b, "POST", "/api/transactions", pay)? == ""
+        assert notices("vo")?.len() == 1 && notices("vo")?[0].kind == "overpaid" && debts()?[0].paid == 1_000_000
+        // Số dư đang là 500.000. A thấy dư 20.000, B thấy thiếu 30.000: giữ cả hai phần chênh.
+        let now = money_in(w)?
+        assert now == 500_000
+        let base = rev()?
+        assert send("A", 962, 3, base, "POST", "/api/adjust", std.json.encode(Adjust { wallet_id: w, balance: now + 20_000, today: D, diff: 20_000 }))? == ""
+        assert send("A", 963, 4, base, "POST", "/api/adjust", std.json.encode(Adjust { wallet_id: w, balance: now + 25_000, today: D, diff: 5_000 }))? == ""
+        assert notices("vo")?.len() == 1
+        assert send("B", 964, 5, base, "POST", "/api/adjust", std.json.encode(Adjust { wallet_id: w, balance: now - 30_000, today: D, diff: -30_000 }))? == ""
+        assert money_in(w)? == now - 5_000 && notices("vo")?.len() == 2
+        // Hoá đơn kỳ này: hai máy cùng bấm trả thì chỉ ghi một lần.
+        let paid: str = std.json.encode(Pay { today: D, due: D })
+        assert schedule_by(bill)?.next_date == D
+        assert send("A", 965, 6, base, "POST", "/api/schedules/$bill/post", paid)? == ""
+        assert send("B", 966, 7, base, "POST", "/api/schedules/$bill/post", paid)? == ""
+        assert money_in(w)? == now - 75_000 && notices("vo")?.len() == 3 && schedule_by(bill)?.next_date == "2026-04-15"
+        // Mỗi người tự đánh dấu đã đọc.
+        stamp("vo", NOW)?
+        for x in notices("vo")? { see_notice(x.id)? }
+        assert notices("vo")?.len() == 0 && notices("chong")?.len() == 3
+    }
+}
+
+test "mất mạng: một máy bỏ qua hoá đơn, máy kia trả hoặc cũng bỏ qua" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = a_wallet()?
+        let bill = save_schedule(Schedule { kind: "bill", wallet_id: w, category_id: food()?, amount: 79_000, note: "YouTube", freq: "month", start_date: "2026-02-15" }, D)?
+        let had = money_in(w)?
+        let b = rev()?
+        let march: str = std.json.encode(Pay { today: D, due: D })
+        // Hai máy cùng bỏ qua thì chỉ dời một kỳ.
+        assert send("A", 970, 1, b, "POST", "/api/schedules/$bill/skip", march)? == ""
+        assert send("B", 971, 2, b, "POST", "/api/schedules/$bill/skip", march)? == ""
+        assert money_in(w)? == had && schedule_by(bill)?.next_date == "2026-04-15"
+        // Máy kia lại chọn lưu đúng kỳ đó: ghi một lần, lịch không nhảy thêm.
+        assert send("B", 972, 3, b, "POST", "/api/schedules/$bill/post", march)? == ""
+        assert send("A", 973, 4, b, "POST", "/api/schedules/$bill/post", march)? == ""
+        assert money_in(w)? == had - 79_000 && schedule_by(bill)?.next_date == "2026-04-15"
+        // Đã trả rồi thì bỏ qua muộn không làm mất kỳ sau.
+        assert send("A", 974, 5, b, "POST", "/api/schedules/$bill/skip", march)? == ""
+        assert money_in(w)? == had - 79_000 && schedule_by(bill)?.next_date == "2026-04-15"
+    }
+}
+
+test "mất mạng: chuyển tiền luôn đủ hai đầu, sửa và xoá cả bộ" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = a_wallet()?
+        let v = save_wallet(Wallet { name: "Riêng", icon: "wallet", color: "#2db84d" })?
+        let b = rev()?
+        assert send("A", 970, 1, b, "POST", "/api/transfer", std.json.encode(Transfer { from: w, to: v, amount: 100_000, fee: 1_000, date: D }))? == ""
+        let gid = entries(D, D, w)?[0].group_id
+        assert tx_count()? == 3 && money_in(w)? + money_in(v)? == 999_000
+        let base = rev()?
+        assert send("B", 971, 90, base, "POST", "/api/transfer", std.json.encode(Transfer { id: gid, from: w, to: v, amount: 200_000, date: D }))? == ""
+        assert send("A", 972, 50, base, "POST", "/api/transfer", std.json.encode(Transfer { id: gid, from: w, to: v, amount: 300_000, date: D }))? == ""
+        assert money_in(v)? == 200_000 && money_in(w)? == 800_000 && tx_count()? == 2
+        assert send("A", 973, 99, base, "DELETE", "/api/transactions/$gid", "")? == ""
+        assert tx_count()? == 0
+        restore(Version { row_id: gid, at: NOW + 99, op: "delete" })?
+        assert tx_count()? == 2 && money_in(v)? == 200_000 && money_in(w)? == 800_000
+    }
+}
+
+test "mất mạng: ví và nhóm đã bị xoá ở máy kia thì không mất khoản đã ghi" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = a_wallet()?
+        let v = save_wallet(Wallet { name: "Bỏ", icon: "wallet", color: "#2db84d" })?
+        let x = save_category(Category { name: "Mèo", icon: "cat", color: "#000000", kind: "expense" })?
+        let y = save_category(Category { name: "Chó", icon: "dog", color: "#000000", kind: "expense" })?
+        let _ = save_entry(Entry { wallet_id: w, category_id: y, amount: 1, date: D })?
+        let b = rev()?
+        stamp("chong", NOW)?
+        delete_wallet(v)?
+        delete_category(x, 0)?
+        let pets = sql"SELECT id FROM categories WHERE name = 'Thú cưng'".scalar<i64>()?
+        delete_category(y, pets)?
+        // Ví mất: khoản ghi được cất nguyên trong lời nhắn để nhập lại.
+        let lost = body_of(Entry { wallet_id: v, category_id: food()?, amount: 45_000, date: D, note: "phở" })
+        assert send("B", 980, 1, b, "POST", "/api/transactions", lost)? != ""
+        assert send("B", 980, 1, b, "POST", "/api/transactions", lost)? != ""
+        let n = notices("vo")?
+        assert n.len() == 1 && n[0].kind == "rejected" && n[0].body == lost && n[0].path == "/api/transactions"
+        // Nhóm gộp sang nhóm khác thì theo nhóm đó, xoá hẳn thì về Chi khác.
+        assert send("B", 981, 2, b, "POST", "/api/transactions", body_of(Entry { wallet_id: w, category_id: y, amount: 7, date: D, note: "gộp" }))? == ""
+        assert send("B", 982, 3, b, "POST", "/api/transactions", body_of(Entry { wallet_id: w, category_id: x, amount: 8, date: D, note: "xoá" }))? == ""
+        assert sql"SELECT category_id FROM transactions WHERE note = 'gộp'".scalar<i64>()? == pets
+        assert sql"SELECT category_id FROM transactions WHERE note = 'xoá'".scalar<i64>()? == special_id("other_out")?
+        assert notices("vo")?.len() == 2
+        // Sửa ví đã bị xoá.
+        assert send("B", 983, 4, b, "POST", "/api/wallets", std.json.encode(Wallet { id: v, name: "Đổi", icon: "wallet", color: "#2db84d" }))? == ""
+        assert notices("vo")?.len() == 3 && !alive("wallets", v)?
+        // Thao tác chỉ dành cho máy chủ không lọt qua hàng chờ.
+        assert send("B", 984, 5, b, "DELETE", "/api/data", "")? != "" && send("B", 985, 5, b, "GET", "/api/snapshot", "")? != ""
+        assert tx_count()? == 3
+    }
+}
+
+test "mất mạng: xoá ví mà máy kia vừa ghi thêm vào thì giữ ví lại" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = a_wallet()?
+        let v = save_wallet(Wallet { name: "Bỏ", icon: "wallet", color: "#2db84d" })?
+        let u = save_wallet(Wallet { name: "Riêng", icon: "wallet", color: "#2db84d" })?
+        let b = rev()?
+        let mine = body_of(Entry { wallet_id: u, category_id: food()?, amount: 5, date: D })
+        assert send("B", 986, 1, b, "POST", "/api/transactions", body_of(Entry { wallet_id: v, category_id: food()?, amount: 45_000, date: D }))? == ""
+        assert send("A", 987, 2, b, "DELETE", "/api/wallets/$v", "")? != ""
+        assert alive("wallets", v)? && tx_count()? == 1 && notices("chong")?.len() == 1
+        // Khoản do chính máy này ghi thì đã biết, xoá bình thường.
+        assert send("A", 988, 3, b, "POST", "/api/transactions", mine)? == ""
+        assert send("A", 989, 4, b, "DELETE", "/api/wallets/$u", "")? == ""
+        assert !alive("wallets", u)? && alive("wallets", w)?
+    }
+}
+
+test "mất mạng: định kỳ và lãi tiết kiệm ghi ở hai nơi ra cùng một mã" {
+    let codes: Vec<str> = []
+    for _ in 0..2 {
+        codes.push(provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+            init_db()?
+            // Tạo bằng thao tác có hạt giống, như khi điện thoại và máy chủ cùng áp một hàng chờ.
+            assert send("A", 990, 1, 0, "POST", "/api/wallets", std.json.encode(Wallet { name: "V", icon: "wallet", color: "#2db84d", opening: 200_000_000 }))? == ""
+            let w = sql"SELECT id FROM wallets".scalar<i64>()?
+            let _ = sql"UPDATE categories SET id = 5 WHERE name = 'Internet'".exec()?
+            assert send("A", 991, 2, 0, "POST", "/api/schedules?today=$D", std.json.encode(Schedule { kind: "recurring", wallet_id: w, category_id: 5, amount: 9, freq: "month", start_date: "2026-02-20" }))? == ""
+            assert send("A", 992, 3, 0, "POST", "/api/deposits?today=$D&past=0", std.json.encode(book(w, "month", "principal")))? == ""
+            assert send("A", 993, 4, 0, "POST", "/api/budgets?today=$D", std.json.encode(Budget { category_id: 5, amount: 9, period: "month", repeats: true }))? == ""
+            daily("2026-08-02", NOW)?
+            daily("2026-08-02", NOW)?
+            assert deposits()?.len() == 2 && budgets()?.len() == 2
+            let all: str = ""
+            for t in entries("2026-01-01", "2026-12-31", w)? { all.push("${t.id}:${t.date}:${t.amount} ") }
+            for d in deposits()? { all.push("${d.id} ") }
+            for x in budgets()? { all.push("${x.id} ") }
+            all
+        })
+    }
+    assert codes[0] == codes[1] && codes[0].len() > 200
+}
+
+test "đồng hồ điện thoại sai không làm app ghi trước nhiều năm" {
+    assert sane_day("2031-01-01", NOW)? == "2026-03-16" && sane_day("2026-03-15", NOW)? == "2026-03-15"
+    assert sane_day("2020-01-01", NOW)? == "2020-01-01"
+}
+
+test "chỉ gửi những trang đã đổi" {
+    let image: Vec<u8> = []
+    for _ in 0..4096 * 3 { image.push(0u8) }
+    image[16] = 16u8
+    let marks = page_marks(image)
+    assert marks.len() == 48
+    let none = pack_pages("{}", image, marks)
+    assert none.len() == 4 + 2 + 12
+    image[5000] = 9u8
+    assert pack_pages("{}", image, marks).len() == 4 + 2 + 12 + 4 + 4096
+    assert pack_pages("{}", image, "").len() == 4 + 2 + 12 + 3 * 4100
+}
+
+test "tìm đúng route cho thao tác từ điện thoại" {
+    let c = find_call("DELETE", "/api/rates/USD/2026-01-02", "")?
+    assert c.route == 30u32 && c.a == "USD" && c.b == "2026-01-02"
+    let d = find_call("POST", "/api/deposits/12/withdraw", "")?
+    assert d.route == 27u32 && d.a == "12"
+    assert find_call("GET", "/api/transactions?from=1&to=2", "")?.query == "from=1&to=2"
+    assert find_call("POST", "/api/push/key", "")?.route == 48u32 && find_call("POST", "/api/ops", "")?.route == 41u32
+    assert try { let _ = find_call("GET", "/etc/passwd", "")?; false } catch { Bad { .. } => true }
+}
+
+fn ids_of(list: Vec<Entry>) -> str {
+    let out: str = ""
+    for e in list { out.push("${e.id} ") }
+    out
+}
+
+test "đọc riêng từng phần ra đúng như lọc từ cả sổ" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = a_wallet()?
+        let hidden = save_wallet(Wallet { name: "Riêng", icon: "wallet", color: "#2db84d", include_total: false })?
+        let trip = save_event(Event { name: "Đà Lạt", icon: "plane", color: "#2db84d" })?
+        let meal = save_entry(Entry { wallet_id: w, category_id: food()?, amount: 10, date: "2026-03-01", event_id: trip })?
+        let _ = save_entry(Entry { wallet_id: w, category_id: special_id("other_in")?, amount: 4, date: "2026-03-02", event_id: trip })?
+        let _ = save_entry(Entry { wallet_id: hidden, category_id: food()?, amount: 7, date: "2026-03-14" })?
+        let loan = save_entry(Entry { wallet_id: w, category_id: special_id("loan")?, amount: 500, date: "2026-03-03", person: "Minh" })?
+        let _ = save_entry(Entry { wallet_id: w, category_id: special_id("collect")?, amount: 200, date: "2026-03-09", ref_id: loan })?
+        let moved = transfer(Transfer { from: w, to: hidden, amount: 50, fee: 3, date: "2026-03-05" })?
+        let _ = save_entry(Entry { wallet_id: w, category_id: food()?, amount: 1, date: "2026-04-01" })?
+        let all = entries("1971-01-01", "2199-12-31", -1)?
+        assert ids_of(entries_of("tx", loan)?) == ids_of(all.filter { e => e.id == loan || e.ref_id == loan }) && entries_of("tx", loan)?.len() == 2
+        assert ids_of(entries_of("tx", moved)?) == ids_of(all.filter { e => e.group_id == moved }) && entries_of("tx", moved)?.len() == 3
+        assert entries_of("tx", meal)?.len() == 1 && entries_of("tx", 0)?.len() == 0 && entries_of("deposit", 0)?.len() == 0
+        assert ids_of(entries_of("event", trip)?) == ids_of(all.filter { e => e.event_id == trip }) && entries_of("event", trip)?.len() == 2
+        assert ids_of(entries_of("debt", 0)?) == ids_of(all.filter { e => e.id == loan || e.ref_id == loan })
+        let shown = entries("1971-01-01", D, 0)?
+        assert ids_of(latest_entries(D, 3)?) == "${shown[0].id} ${shown[1].id} ${shown[2].id} " && ids_of(latest_entries(D, 99)?) == ids_of(shown)
+        let e = events()?[0]
+        assert e.spent == 10 && e.earned == 4
+        let full = report("2026-03-02", D, 0)?
+        let brief = report_of("2026-03-02", D, 0, true)?
+        assert full.opening == 999_990 && full.ending == 999_641 && full.fx == 0 && brief.ending == 0
+        assert std.json.encode(full.flows) == std.json.encode(brief.flows) && std.json.encode(full.days) == std.json.encode(brief.days)
+        assert std.json.encode(full.categories) == std.json.encode(brief.categories)
+    }
+}
+
+fn sent_at(base: i64) -> Batch {
+    Batch { schema: LATEST, device: "A", ops: [Op { id: 9000, method: "POST", path: "/api/events", at: NOW, day: D, base }] }
+}
+
+test "dọn dấu vết thao tác cũ mà vẫn không ghi hai lần" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = a_wallet()?
+        let body = body_of(Entry { wallet_id: w, category_id: food()?, amount: 5, date: D })
+        let start = rev()?
+        for i in 0..120 { assert send("A", 1000 + i.to_i64(), i.to_i64(), start, "POST", "/api/transactions", body)? == "" }
+        assert send("B", 5000, 1, start, "POST", "/api/transactions", body)? == ""
+        let later: i64 = NOW + 40 * 86_400_000
+        // Chưa đủ 30 ngày, hoặc điện thoại chưa thấy kết quả, thì chưa bỏ gì.
+        forget_ops(sent_at(rev()?), NOW + 86_400_000)?
+        forget_ops(sent_at(start), later)?
+        assert count("ops")? == 121
+        // Đã thấy hết: giữ lại 100 lần ghi gần nhất và mọi thao tác của máy khác.
+        let top = rev()?
+        forget_ops(sent_at(top), later)?
+        assert count("ops")? < 121 && sql"SELECT count(*) FROM ops WHERE device = 'B'".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM ops WHERE device = 'A' AND rev < ${top - 100}".scalar<i64>()? == 0
+        let before = tx_count()?
+        assert send("A", 1119, 119, start, "POST", "/api/transactions", body)? == "" && tx_count()? == before
+    }
+}

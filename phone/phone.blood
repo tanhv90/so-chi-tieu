@@ -1,0 +1,94 @@
+/// Lõi của sổ chạy trong trình duyệt khi mất mạng: cùng quy tắc và cùng cơ sở dữ liệu với máy chủ.
+/// Mỗi lần gọi nhận trọn bản sổ, làm việc trong bộ nhớ rồi trả kết quả, không giữ gì giữa hai lần.
+namespace ledger
+
+/// `kind`: 0 là kết quả JSON, 1 là bản sổ mới, 2 là lỗi để hiện cho người dùng, 3 là lỗi bên trong.
+extern service Host {
+    fn out(kind: u32, data: [u8]) = "core_out"
+}
+
+/// Tăng số này khi `web/app.js` cần thứ mà lõi cũ chưa có, để app không dùng nhầm lõi cất từ bản trước.
+@export("core_api")
+pub fn core_api() -> i32 { 4 }
+
+/// `mode`: `read` đọc một mục, `reads` đọc nhiều mục trong một lần mở sổ, `sync` làm việc của ngày mới rồi đọc trạng thái, `write` ghi một thao tác vừa bấm,
+/// `merge` áp lại cả hàng chờ lên bản sổ mới tải về, `marks` tính dấu vân tay từng trang.
+@derive(std.Json)
+priv struct Job { mode: str, day: str, now: i64, who: str, members: Vec<Member> = [], device: str = "", ops: Vec<Op> = [] }
+
+priv fn work(j: Job) -> str needs { sql.Db } fails { sql.Error, Bad } {
+    if needs_upgrade()? { init_db()? }
+    match j.mode {
+        "sync" => {
+            daily(clean_date(j.day)?, j.now)?
+            std.json.encode(load_state(j.day, Caller { who: j.who.clone(), members: j.members.clone(), backup: Backup { on: false, at: 0, error: "" } })?)
+        },
+        "read" => {
+            let op: Op = j.ops[0].clone()
+            read(find_call(op.method, op.path, op.body)?)? ?? fail Bad { msg: "Việc này cần có mạng" }
+        },
+        // Mảng `[["kết quả"], ["", "lỗi"], …]`: một mục hỏng không làm hỏng các mục đọc cùng lượt.
+        "reads" => {
+            let all: Vec<Vec<str>> = []
+            for op in j.ops {
+                all.push(try { [read(find_call(op.method, op.path, op.body)?)? ?? fail Bad { msg: "Việc này cần có mạng" }] } catch {
+                    Bad { msg } => ["", msg],
+                    _ => ?,
+                })
+            }
+            std.json.encode(all)
+        },
+        "write" => {
+            // Việc của ngày mới (định kỳ, đáo hạn) phải nằm trong sổ trước, rồi mới ghi thao tác lên trên.
+            daily(clean_date(j.day)?, j.now)?
+            let op: Op = j.ops[0].clone()
+            let c: Call = find_call(op.method, op.path, op.body)?
+            if !queueable(c.route) { fail Bad { msg: "Việc này cần có mạng" } }
+            let id: i64 = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+                provide { sql.InTx(tx.id()) } {
+                    stamp(j.who, op.at)?
+                    let _ = sql"UPDATE ctx SET seed = ${op.id} WHERE id = 1".exec()?
+                    let made: i64 = change(c)?
+                    let _ = sql"UPDATE ctx SET seed = 0 WHERE id = 1".exec()?
+                    made
+                }
+            })?
+            std.json.encode(Done { id })
+        },
+        "merge" => {
+            for op in j.ops { let _ = apply_op(op, j.device, j.who, j.now)? }
+            "[]"
+        },
+        _ => fail Bad { msg: "Không tìm thấy" },
+    }
+}
+
+/// Phiên bản bảng dữ liệu mà lõi này hiểu, để biết khi nào phải tải lại app.
+@export("core_schema")
+pub fn core_schema() -> i32 { LATEST.to_i32() }
+
+@export("core_run")
+pub fn core_run(image: [u8], ask: [u8]) {
+    provide { Host } {
+        let j: Job = std.json.decode_bytes<Job>(ask) catch { _ => { Host.out(3u32, std.bytes.of_str("yêu cầu hỏng")); return } }
+        if j.mode == "marks" { Host.out(0u32, std.bytes.of_str(page_marks(image))); return }
+        let copy: Vec<u8> = Vec.with_capacity<u8>(image.len)
+        copy.push_bytes(image)
+        // Thư viện SQL đòi có đồng hồ và nguồn ngẫu nhiên. Giờ giấc và hạt giống đều đi kèm thao tác, nên
+        // bản cố định là đủ và giúp hai máy ra cùng kết quả.
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            try {
+                provide { sql.sqlite.OpenBytes(copy, .{}) } {
+                    // Mở app mà không có việc tới hạn thì sổ không đổi, khỏi trả lại bản mới.
+                    let same: bool = j.mode == "read" || j.mode == "reads" || (j.mode == "sync" && !needs_upgrade()? && !has_due(j.day)?)
+                    let text: str = work(j)?
+                    if !same { Host.out(1u32, sql.sqlite.Sqlite.export_bytes()?) }
+                    Host.out(0u32, std.bytes.of_str(text))
+                }
+            } catch {
+                Bad { msg } => Host.out(2u32, std.bytes.of_str(msg)),
+                err => Host.out(3u32, std.bytes.of_str(std.text.show(err))),
+            }
+        }
+    }
+}

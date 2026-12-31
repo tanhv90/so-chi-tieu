@@ -1,0 +1,195 @@
+/// Sổ chi tiêu: REST API và file tĩnh trên `http.App`, dữ liệu trong SQLite.
+namespace ledger
+
+@derive(std.Json)
+pub struct Pull { pub schema: i64, pub today: str, pub pages: str = "" }
+
+/// Phần đầu của gói [[pack_pages]]. `rev` là số thứ tự của lần ghi mới nhất có trong bản sổ.
+@derive(std.Json)
+pub struct Head { pub schema: i64, pub rev: i64, pub me: str, pub members: Vec<Member>, pub backup: Backup }
+
+priv fn call_of(req: http.Request) -> Call {
+    Call {
+        route: req.route_id(), a: req.param(0) ?? "", b: req.param(1) ?? "",
+        query: std.bytes.to_str(req.query()) ?? "", body: std.bytes.to_str(req.body_bytes()) ?? "",
+    }
+}
+
+priv fn json_text(move text: str) -> http.Response { http.Response.text(200, move text).with_content_type("application/json") }
+
+/// App trên điện thoại cũ hơn hoặc mới hơn sổ thì phải tải lại app trước, không thì đọc sai bảng.
+priv fn app_old() -> http.Response { http.Response.error_json(409, "app_old", "Cần tải lại app để dùng bản mới") }
+
+/// Bộ sao lưu ghi file này: dòng đầu là giây của lần thành công gần nhất, dòng sau là lỗi nếu có.
+fn read_backup(path: str) -> Backup needs { std.sys.Fs } {
+    let raw: str = std.sys.Fs.read_text(path) catch { _ => return Backup { on: false, at: 0, error: "" } }
+    let lines: Vec<str> = raw.split("\n")
+    let at: i64 = number(lines[0].trim()) catch { Bad { .. } => 0 }
+    Backup { on: true, at, error: if lines.len() > 1 { lines[1].trim() } else { "" } }
+}
+
+/// Bọc một ô CSV. Ô bắt đầu bằng ký tự công thức được thêm dấu nháy để bảng tính không chạy nó.
+fn csv_cell(raw: str) -> str {
+    let risky: bool = raw.starts_with("=") || raw.starts_with("+") || raw.starts_with("-") || raw.starts_with("@")
+    let safe: str = raw.replace("\"", "\"\"")
+    if risky { "\"'$safe\"" } else { "\"$safe\"" }
+}
+
+@derive(sql.Row)
+priv struct CsvRow { date: str, wallet: str, category: str, amount: i64, unit: str, vnd: i64, note: str, person: str, event: str, exclude: bool }
+
+fn export_csv() -> str needs { sql.Db } fails { sql.Error, Bad } {
+    let rows: Vec<CsvRow> = sql"SELECT t.date, w.name AS wallet, c.name AS category, t.amount * c.flow AS amount, w.unit, t.vnd * c.flow AS vnd, t.note, t.person, coalesce(e.name, '') AS event, t.exclude FROM transactions t JOIN wallets w ON w.id = t.wallet_id JOIN categories c ON c.id = t.category_id LEFT JOIN events e ON e.id = t.event_id ORDER BY t.date, t.id".query_as<CsvRow>()?
+    let out: str = "\u{feff}Ngày,Ví,Nhóm,Số tiền,Loại tiền,Quy ra đồng,Ghi chú,Với,Sự kiện,Không tính vào báo cáo\r\n"
+    for r in rows {
+        let hidden: str = if r.exclude { "Có" } else { "" }
+        out.push("${r.date},${csv_cell(r.wallet)},${csv_cell(r.category)},${plain_amount(r.amount, r.unit)?},${r.unit},${r.vnd},${csv_cell(r.note)},${csv_cell(r.person)},${csv_cell(r.event)},$hidden\r\n")
+    }
+    out
+}
+
+/// Chạy một lệnh ghi trọn trong một transaction, lỗi là hoàn tác hết.
+fn change_in_tx(c: Call, who: str, at: i64) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } {
+            stamp(who, at)?
+            change(c)?
+        }
+    })?
+}
+
+fn answer(req: http.Request, web: str, by: Caller) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock } fails { sql.Error, Bad } {
+    let c: Call = call_of(req)
+    let now: i64 = std.sys.Clock.wall().ns / 1_000_000
+    if read(c)? is .Some(text) { return json_text(text.clone()) }
+    match c.route {
+        3u32 => return http.Response.text(200, export_csv()?)
+            .with_content_type("text/csv; charset=utf-8")
+            .with_header("Content-Disposition", "attachment; filename=\"so-chi-tieu.csv\""),
+        // Bản chụp trọn vẹn của sổ, dùng cho bộ sao lưu và nút tải về.
+        24u32 => return http.Response.bytes(200, sql.sqlite.Sqlite.export_bytes()?)
+            .with_content_type("application/vnd.sqlite3")
+            .with_header("Content-Disposition", "attachment; filename=\"so-chi-tieu.db\""),
+        21u32 | 22u32 => {
+            let path: str = std.bytes.to_str(req.path()) ?? "/"
+            return http.serve_file(std.path.OsPath.from_str(web), path, req, http.FileOptions { cache_control: .Some("no-cache") })
+        },
+        // Ba route này dành cho bộ gửi thông báo chạy cạnh app.
+        46u32 | 47u32 | 48u32 => {
+            if by.who != "local" { return http.Response.error_json(403, "local_only", "Chỉ dùng trên máy chủ") }
+            if c.route == 46u32 { return json_text(std.json.encode(outbox(clean_date(ask_for(c, "today"))?)?)) }
+        },
+        _ => (),
+    }
+    // Trang web lạ không gửi được JSON sang đây nếu thiếu CORS, nên đòi đúng kiểu này là đủ chặn CSRF.
+    let kind: str = req.header("content-type") ?? ""
+    if !(req.method() is .Delete) && !kind.starts_with("application/json") {
+        return http.Response.error_json(415, "bad_type", "Cần Content-Type: application/json")
+    }
+    match c.route {
+        0u32 => {
+            let today: str = sane_day(decode<Today>(c)?.today, now)?
+            daily(today, now)?
+            http.Response.json(200, load_state(today, by)?)
+        },
+        41u32 => {
+            let batch: Batch = decode<Batch>(c)?
+            if batch.schema != LATEST { return app_old() }
+            let out: Vec<Merged> = []
+            for op in batch.ops { out.push(Merged { id: op.id, error: apply_op(op, batch.device, by.who, now)? }) }
+            forget_ops(batch, now)?
+            http.Response.json(200, out)
+        },
+        42u32 => {
+            let p: Pull = decode<Pull>(c)?
+            if p.schema != LATEST { return app_old() }
+            daily(sane_day(p.today, now)?, now)?
+            // `rev` đọc trước bản chụp: nếu có ai ghi xen giữa thì cùng lắm báo đụng nhau thừa, không bao giờ sót.
+            let rev: i64 = sql"SELECT rev FROM ctx WHERE id = 1".scalar<i64>()?
+            let image: Vec<u8> = sql.sqlite.Sqlite.export_bytes()?
+            let head: str = std.json.encode(Head { schema: LATEST, rev, me: by.who.clone(), members: by.members.clone(), backup: by.backup.clone() })
+            http.Response.bytes(200, pack_pages(head, image, p.pages)).with_content_type("application/octet-stream")
+        },
+        _ => {
+            let id: i64 = change_in_tx(c, by.who, now)?
+            if c.route == 20u32 { init_db()? }
+            http.Response.json(200, Done { id })
+        },
+    }
+}
+
+pub layer Ledger(move web: str, move members: Vec<Member>, move backup: str): http.App needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let i: u32 = 0u32
+        for line in ROUTES.lines() {
+            let cells: Vec<str> = line.trim().split(" ")
+            let end: http.Endpoint = match cells[0] {
+                "GET" => http.get_route(cells[1]),
+                "POST" => http.post_route(cells[1]),
+                _ => http.delete_route(cells[1]),
+            }
+            b.add_endpoint(end, i)?
+            i += 1u32
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        let login: str = req.header("tailscale-user-login") ?? ""
+        let who: str = identify(login, req.header("x-forwarded-for") is .Some(_), req.header("host") ?? "", members) ?? {
+            std.sys.Stdio.eprintln("từ chối: \"$login\" không có trong MEMBERS")
+            let name: str = if login == "" { "Thiết bị này" } else { "Tài khoản $login" }
+            return http.Response.error_json(403, "not_member", "$name chưa được thêm vào sổ")
+        }
+        try { answer(req, web, Caller { who, members: members.clone(), backup: read_backup(backup) })? } catch {
+            Bad { msg } => http.Response.error_json(400, "bad_input", msg),
+            err => {
+                std.sys.Stdio.eprintln("lỗi: ${std.text.show(err)}")
+                http.Response.error_json(500, "store_error", "Không ghi được dữ liệu, thử lại nhé")
+            },
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let db: str = std.sys.Env.var("DB_PATH") ?? "so-chi-tieu.db"
+        let web: str = std.sys.Env.var("WEB_DIR") ?? "web"
+        let backup: str = std.sys.Env.var("BACKUP_STATUS") ?? "backup/status"
+        let members: Vec<Member> = read_members(std.sys.Env.var("MEMBERS") ?? "") catch {
+            Bad { msg } => { std.sys.Stdio.eprintln("lỗi: $msg"); return 1u8 },
+        }
+        // Chỉ dùng trong container, nơi Docker giới hạn cổng về lại máy này. Xem access.blood.
+        let addr: u32 = if std.sys.Env.var("LISTEN_ALL") is .Some(_) { http.ANY_ADDR } else { http.LOOPBACK }
+        try {
+            provide { sql.sqlite.Open(db, .{}) } {
+                // Mặc định có thể mất vài lần ghi cuối nếu máy mất điện; sổ tiền thì ghi chắc từng lần.
+                sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+                if needs_upgrade()? {
+                    let copy: str = "$db.before-v${std.text.show(LATEST)}"
+                    std.sys.Fs.write(copy, sql.sqlite.Sqlite.export_bytes()?)?
+                    std.sys.Stdio.eprintln("Đã chụp sổ cũ vào $copy trước khi nâng cấp")
+                }
+                init_db()?
+                provide { Ledger(web, members, backup) } {
+                    let listener = http.listen_on(addr, 3000)?
+                    defer { std.sys.Net.close(move listener) ?? () }
+                    let signals = std.sys.Signals.open([.Int, .Term])?
+                    defer signals.close() ?? ()
+                    std.sys.Stdio.eprintln("Sổ chi tiêu chạy ở http://localhost:3000")
+                    http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+                    0u8
+                }
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("lỗi: không mở được cổng 3000, có thể đang bị chương trình khác dùng")
+                1u8
+            }
+            _ => {
+                std.sys.Stdio.eprintln("lỗi: không mở được cơ sở dữ liệu $db")
+                1u8
+            }
+        }
+    }
+}

@@ -1,0 +1,203 @@
+/// Đơn vị tiền, giá theo ngày, giá vốn và lời lỗ.
+///
+/// Số tiền luôn là số nguyên của đơn vị nhỏ nhất: đồng, cent, hoặc 1/1000 chỉ vàng. Giá là số đồng
+/// cho `lot` đơn vị lớn (1 USD, 100 JPY, 1 chỉ; xem currencies.blood), lấy theo giá MUA VÀO, tức số nhận được nếu bán lại.
+namespace ledger
+
+@derive(std.Json, sql.Row)
+pub struct Rate { pub unit: str, pub date: str, pub price: i64, pub source: str = "manual" }
+
+/// Chặn trên cho ngoại tệ và vàng, để số lượng × giá luôn nằm trong i64.
+const MAX_FOREIGN: i64 = 10_000_000_000
+const MAX_PRICE: i64 = 100_000_000
+
+/// Giá gửi lên: `price` đồng cho `per` đơn vị. Bỏ trống `per` thì tính theo đúng `lot` của loại tiền, như khi nhập tay.
+@derive(std.Json)
+pub struct Quote { pub unit: str, pub date: str, pub price: i64, pub source: str = "manual", pub per: i64 = 0 }
+
+pub fn unit_scale(unit: str) -> i64 fails { Bad } { unit_of(unit)?.scale }
+
+/// Đổi giá gửi lên về giá của `lot` đơn vị. Bộ lấy giá gửi giá của 100 đơn vị để giữ được hai số lẻ của bảng giá.
+pub fn quoted(q: Quote) -> Rate fails { Bad } {
+    let lot: i64 = unit_of(q.unit)?.lot
+    let price: i64 = q.price
+    if q.per != 0 {
+        if q.per < 0 || q.per > 1_000_000 || price < 0 || price > MAX_PRICE * 100 { fail Bad { msg: "Giá không hợp lệ" } }
+        price = (price * lot + q.per / 2) / q.per
+    }
+    Rate { unit: q.unit.clone(), date: q.date.clone(), price, source: q.source.clone() }
+}
+
+pub fn max_of(unit: str) -> i64 { if unit == "VND" { MAX_AMOUNT } else { MAX_FOREIGN } }
+
+pub fn check_money(n: i64, unit: str) fails { Bad } {
+    check_amount(n)?
+    if n > max_of(unit) { fail Bad { msg: "Số tiền quá lớn" } }
+}
+
+/// Loại tiền của ví; báo lỗi nếu ví không tồn tại.
+pub fn wallet_unit(id: i64) -> str needs { sql.Db } fails { sql.Error, Bad } {
+    check_wallet(id)?
+    sql"SELECT unit FROM wallets WHERE id = $id".scalar<str>()?
+}
+
+/// `a * b / c` làm tròn xuống, không tràn số dù tích vượt i64. Cần `0 <= a <= c`, `b >= 0`, `c > 0`.
+pub fn mul_div(a: i64, b: i64, c: i64) -> i64 {
+    let q: i64 = 0
+    let r: i64 = 0
+    let bit: i64 = 1
+    while bit <= b / 2 { bit *= 2 }
+    while bit > 0 {
+        q *= 2
+        r *= 2
+        if r >= c { r -= c; q += 1 }
+        if b / bit % 2 == 1 {
+            r += a
+            if r >= c { r -= c; q += 1 }
+        }
+        bit = bit / 2
+    }
+    q
+}
+
+/// Giá của ngày `day`: ngày gần nhất trước đó, hoặc giá đầu tiên nếu trước đó chưa có. 0 là chưa có giá nào.
+pub fn price_on(unit: str, day: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let past: Option<Rate> = sql"SELECT unit, date, price, source FROM rates WHERE unit = $unit AND date <= $day ORDER BY date DESC LIMIT 1".query_opt<Rate>()?
+    if past is .Some(r) { return r.price }
+    let first: Option<Rate> = sql"SELECT unit, date, price, source FROM rates WHERE unit = $unit ORDER BY date LIMIT 1".query_opt<Rate>()?
+    if first is .Some(r) { r.price } else { 0 }
+}
+
+pub fn worth_at(n: i64, unit: str, price: i64) -> i64 fails { Bad } {
+    if unit == "VND" { return n }
+    let u: Unit = unit_of(unit)?
+    let whole: i64 = u.scale * u.lot
+    if n < 0 { return 0 - (((0 - n) * price + whole / 2) / whole) }
+    (n * price + whole / 2) / whole
+}
+
+/// Giá trị bằng đồng của một khoản trong ví, theo giá của ngày giao dịch.
+pub fn priced(wallet: i64, n: i64, day: str) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
+    let unit: str = wallet_unit(wallet)?
+    if unit == "VND" { return n }
+    worth_at(n, unit, price_on(unit, day)?)?
+}
+
+pub fn rates(unit: str) -> Vec<Rate> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT unit, date, price, source FROM rates WHERE unit = $unit ORDER BY date DESC LIMIT 400".query_as<Rate>()?
+}
+
+pub fn latest_prices() -> Vec<Rate> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT r.unit, r.date, r.price, r.source FROM rates r JOIN (SELECT unit, max(date) AS date FROM rates GROUP BY unit) m ON m.unit = r.unit AND m.date = r.date".query_as<Rate>()?
+}
+
+/// Lưu giá của một ngày. Giá tự lấy không đè lên giá nhập tay, và bị từ chối nếu nhảy quá 30%
+/// so với giá trước đó, vì như vậy thường là trang nguồn đổi đơn vị.
+pub fn save_rate(sent: Rate) needs { sql.Db } fails { sql.Error, Bad } {
+    // Thao tác xếp hàng từ bản app trước lược đồ 5 còn ghi nguồn là `tay`.
+    let r: Rate = Rate { unit: sent.unit.clone(), date: sent.date.clone(), price: sent.price, source: if sent.source == "tay" { "manual" } else { sent.source.clone() } }
+    let _ = unit_scale(r.unit)?
+    if r.unit == "VND" { fail Bad { msg: "Loại tiền không hợp lệ" } }
+    if r.source != "manual" && r.source != "vcb" && r.source != "pnj" { fail Bad { msg: "Nguồn giá không hợp lệ" } }
+    if r.price <= 0 || r.price > MAX_PRICE { fail Bad { msg: "Giá không hợp lệ" } }
+    let date: str = clean_date(r.date)?
+    if r.source != "manual" {
+        let manual: i64 = sql"SELECT count(*) FROM rates WHERE unit = ${r.unit} AND date = $date AND source = 'manual'".scalar<i64>()?
+        if manual > 0 { return }
+        let last: i64 = price_on(r.unit, date)?
+        if last > 0 && (r.price * 10 > last * 13 || r.price * 10 < last * 7) { fail Bad { msg: "Giá ${r.unit} thay đổi bất thường, hãy kiểm tra và nhập tay" } }
+    }
+    if r.source != "manual" { drop_stale(r.unit, date)? }
+    let _ = sql"DELETE FROM rates WHERE unit = ${r.unit} AND date = $date".exec()?
+    let _ = sql"INSERT INTO rates(unit, date, price, source) VALUES(${r.unit}, $date, ${r.price}, ${r.source})".exec()?
+    revalue(r.unit, date)?
+}
+
+/// Bộ lấy giá gửi cả bảng của ngân hàng, để thêm ví loại nào cũng có giá ngay. Loại chưa có ví nào thì chỉ giữ
+/// giá mới nhất, kẻo sổ phình ra vì những loại tiền không ai dùng. USD, EUR và vàng vẫn giữ đủ như trước giờ.
+priv fn drop_stale(unit: str, date: str) needs { sql.Db } fails { sql.Error } {
+    if unit == "USD" || unit == "EUR" || unit == "SJC" || unit == "NHAN" { return }
+    let _ = sql"DELETE FROM rates WHERE unit = $unit AND source <> 'manual' AND date < $date AND NOT EXISTS (SELECT 1 FROM wallets WHERE unit = $unit)".exec()?
+}
+
+pub fn delete_rate(unit: str, day: str) needs { sql.Db } fails { sql.Error, Bad } {
+    let _ = sql"DELETE FROM rates WHERE unit = $unit AND date = $day".exec()?
+    revalue(unit, day)?
+}
+
+/// Tính lại giá trị các giao dịch dùng giá của ngày `day`, tức là tới trước ngày có giá kế tiếp.
+/// Hai đầu của một lần chuyển tiền giữ nguyên, vì chúng theo tỷ giá thật của lần đó.
+priv fn revalue(unit: str, day: str) needs { sql.Db } fails { sql.Error, Bad } {
+    let price: i64 = price_on(unit, day)?
+    if price == 0 { return }
+    let earlier: i64 = sql"SELECT count(*) FROM rates WHERE unit = $unit AND date < $day".scalar<i64>()?
+    let from: str = if earlier == 0 { "" } else { day.clone() }
+    let to: str = sql"SELECT coalesce(min(date), '9999') FROM rates WHERE unit = $unit AND date > $day".scalar<str>()?
+    let u: Unit = unit_of(unit)?
+    let whole: i64 = u.scale * u.lot
+    let half: i64 = whole / 2
+    let _ = sql"UPDATE transactions SET vnd = (amount * $price + $half) / $whole WHERE date >= $from AND date < $to AND wallet_id IN (SELECT id FROM wallets WHERE unit = $unit) AND (vnd = 0 OR category_id NOT IN (SELECT id FROM categories WHERE special IN ('transfer_in', 'transfer_out')))".exec()?
+}
+
+@derive(sql.Row)
+priv struct Move { flow: i64, amount: i64, vnd: i64 }
+
+pub struct Holding { pub cost: i64, pub realized: i64 }
+
+/// Giá vốn bình quân của số đang giữ và phần đã lời lỗ khi bán hoặc tiêu, đều bằng đồng.
+/// Trong cùng một ngày, mua được tính trước bán.
+pub fn holding(w: Wallet, today: str) -> Holding needs { sql.Db } fails { sql.Error } {
+    let qty: i64 = w.opening
+    let cost: i64 = w.opening_cost
+    let realized: i64 = 0
+    // Phần đã bán quá số đang có (do nhập thiếu lần mua): không tính lời lỗ, chờ lần mua sau bù vào.
+    let short: i64 = 0
+    let moves: Vec<Move> = sql"SELECT c.flow, t.amount, t.vnd FROM transactions t JOIN categories c ON c.id = t.category_id WHERE t.wallet_id = ${w.id} AND t.date <= $today ORDER BY t.date, c.flow DESC, t.created, t.id".query_as<Move>()?
+    for m in moves {
+        if m.flow > 0 {
+            let cover: i64 = if m.amount < short { m.amount } else { short }
+            short -= cover
+            qty += m.amount - cover
+            cost += m.vnd - mul_div(cover, m.vnd, m.amount)
+        } else {
+            let take: i64 = if m.amount < qty { m.amount } else { qty }
+            if take > 0 {
+                let used: i64 = mul_div(take, cost, qty)
+                realized += mul_div(take, m.vnd, m.amount) - used
+                cost -= used
+                qty -= take
+            }
+            short += m.amount - take
+        }
+    }
+    Holding { cost, realized }
+}
+
+@derive(sql.Row)
+priv struct Amount { unit: str, first: i64, last: i64 }
+
+pub struct Worth { pub first: i64, pub last: i64 }
+
+/// Tổng giá trị bằng đồng của các ví tính vào Tổng, vào cuối ngày `first` và cuối ngày `last`. Tính cả hai
+/// trong một lượt đọc, vì mỗi lượt phải đi qua cả sổ.
+pub fn total_worth(first: str, last: str) -> Worth needs { sql.Db } fails { sql.Error, Bad } {
+    let end: str = if first > last { first.clone() } else { last.clone() }
+    let list: Vec<Amount> = sql"SELECT w.unit, w.opening + coalesce(s.first, 0) AS first, w.opening + coalesce(s.last, 0) AS last FROM wallets w LEFT JOIN (SELECT t.wallet_id, sum(CASE WHEN t.date <= $first THEN t.amount * c.flow ELSE 0 END) AS first, sum(CASE WHEN t.date <= $last THEN t.amount * c.flow ELSE 0 END) AS last FROM transactions t JOIN categories c ON c.id = t.category_id WHERE t.date <= $end GROUP BY t.wallet_id) s ON s.wallet_id = w.id WHERE w.include_total = 1 AND w.archived = 0".query_as<Amount>()?
+    let sum: Worth = Worth { first: 0, last: 0 }
+    for a in list {
+        let vnd: bool = a.unit == "VND"
+        sum.first += worth_at(a.first, a.unit, if vnd { 1 } else { price_on(a.unit, first)? })?
+        sum.last += worth_at(a.last, a.unit, if vnd { 1 } else { price_on(a.unit, last)? })?
+    }
+    sum
+}
+
+/// Viết số tiền dạng thập phân cho file CSV: 1050 cent thành `10.50`.
+pub fn plain_amount(n: i64, unit: str) -> str fails { Bad } {
+    let scale: i64 = unit_scale(unit)?
+    if scale == 1 { return std.text.show(n) }
+    let size: i64 = if n < 0 { 0 - n } else { n }
+    let rest: str = std.text.show(scale + size % scale)
+    let sign: str = if n < 0 { "-" } else { "" }
+    "$sign${std.text.show(size / scale)}.${rest[1..rest.len()]}"
+}

@@ -1,0 +1,490 @@
+/// Kiểm tra các quy tắc tiền nong trên SQLite trong bộ nhớ.
+namespace ledger
+
+const T: str = "2026-03-15"
+
+fn wallet_named(name: str, opening: i64) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
+    save_wallet(Wallet { name: name.clone(), icon: "wallet", color: "#2db84d", opening })?
+}
+
+fn cat_named(name: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id FROM categories WHERE name = $name".scalar<i64>()?
+}
+
+fn spend(wallet: i64, cat: i64, amount: i64, date: str) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
+    save_entry(Entry { wallet_id: wallet, category_id: cat, amount, date: date.clone() })?
+}
+
+fn balance(id: i64) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
+    for w in wallets(T)? { if w.id == id { return w.balance } }
+    -1
+}
+
+fn tx_count() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM transactions".scalar<i64>()? }
+
+test "kỳ ngân sách" {
+    let w = period_of("week", "2026-03-15")?
+    assert w.start == "2026-03-09" && w.end == "2026-03-15"
+    let m = period_of("month", "2028-02-10")?
+    assert m.start == "2028-02-01" && m.end == "2028-02-29"
+    let q = period_of("quarter", "2026-12-31")?
+    assert q.start == "2026-10-01" && q.end == "2026-12-31"
+    let y = period_of("year", "2026-03-15")?
+    assert y.start == "2026-01-01" && y.end == "2026-12-31"
+}
+
+test "lặp ngày 31 không bị trôi" {
+    assert occurrence("2026-01-31", "month", 1, 1)? == "2026-02-28"
+    assert occurrence("2026-01-31", "month", 1, 2)? == "2026-03-31"
+    assert occurrence("2024-02-29", "year", 1, 1)? == "2025-02-28"
+    assert occurrence("2026-12-30", "week", 2, 1)? == "2027-01-13"
+}
+
+test "số dư, giao dịch tương lai và nhập sai" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = wallet_named("Tiền mặt", 1_000_000)?
+        let _ = spend(w, cat_named("Ăn uống")?, 50_000, T)?
+        let _ = spend(w, cat_named("Lương")?, 200_000, T)?
+        let _ = spend(w, cat_named("Ăn uống")?, 999, "2026-03-16")?
+        assert balance(w)? == 1_150_000
+        assert try { let _ = spend(w, 1, 0, T)?; false } catch { Bad { .. } => true, _ => false }
+        assert try { let _ = spend(w, 1, 5, "2026-02-30")?; false } catch { Bad { .. } => true, _ => false }
+        assert try { let _ = spend(99, 1, 5, T)?; false } catch { Bad { .. } => true, _ => false }
+        assert try { let _ = spend(w, 9999, 5, T)?; false } catch { Bad { .. } => true, _ => false }
+    }
+}
+
+test "chuyển tiền có phí không lọt vào báo cáo trừ phần phí" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let a = wallet_named("A", 500_000)?
+        let b = wallet_named("B", 0)?
+        let gid = transfer(Transfer { from: a, to: b, amount: 100_000, fee: 3_000, date: T })?
+        assert balance(a)? == 397_000 && balance(b)? == 100_000
+        let r = report("2026-03-01", "2026-03-31", 0)?
+        assert r.flows.expense == 3_000 && r.flows.income == 0
+        assert r.opening == 500_000 && r.ending == 497_000
+        // Sửa cả bộ: đảo chiều, bỏ phí, rồi thêm phí lại; không sinh thêm giao dịch.
+        let _ = transfer(Transfer { id: gid, from: b, to: a, amount: 70_000, date: "2026-03-14" })?
+        assert balance(a)? == 570_000 && balance(b)? == -70_000 && tx_count()? == 2
+        let _ = transfer(Transfer { id: gid, from: a, to: b, amount: 100_000, fee: 5_000, date: T })?
+        assert balance(a)? == 395_000 && balance(b)? == 100_000 && tx_count()? == 3
+        assert try { let _ = transfer(Transfer { id: 12345, from: a, to: b, amount: 1, date: T })?; false } catch { Bad { .. } => true, _ => false }
+        let first = entries(T, T, a)?
+        delete_entry(first[0].id)?
+        assert tx_count()? == 0
+        assert try { let _ = transfer(Transfer { from: a, to: a, amount: 1, date: T })?; false } catch { Bad { .. } => true, _ => false }
+    }
+}
+
+test "vay nợ: trả dần, không trả quá, xoá theo khoản gốc" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = wallet_named("Ví", 1_000)?
+        let debt = spend(w, special_id("debt")?, 1_000, T)?
+        assert balance(w)? == 2_000
+        let repay = special_id("repay")?
+        let _ = save_entry(Entry { wallet_id: w, category_id: repay, amount: 400, date: T, ref_id: debt })?
+        assert debts()?[0].paid == 400
+        assert balance(w)? == 1_600
+        assert try { let _ = save_entry(Entry { wallet_id: w, category_id: repay, amount: 601, date: T, ref_id: debt })?; false } catch { Bad { .. } => true, _ => false }
+        assert try { let _ = save_entry(Entry { wallet_id: w, category_id: special_id("collect")?, amount: 1, date: T, ref_id: debt })?; false } catch { Bad { .. } => true, _ => false }
+        let r = report("2026-03-01", "2026-03-31", 0)?
+        assert r.flows.income == 0 && r.flows.expense == 0 && r.flows.debt == 600
+        delete_entry(debt)?
+        assert tx_count()? == 0
+    }
+}
+
+test "ngân sách gồm nhóm con, bỏ qua giao dịch bị loại và tự mở kỳ mới" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = wallet_named("Ví", 0)?
+        let food = cat_named("Ăn uống")?
+        let _ = save_budget(Budget { category_id: food, amount: 100, period: "month", repeats: true }, T)?
+        let _ = spend(w, food, 10, "2026-03-01")?
+        let _ = spend(w, cat_named("Cà phê")?, 20, "2026-03-31")?
+        let _ = spend(w, cat_named("Xăng xe")?, 40, T)?
+        let _ = save_entry(Entry { wallet_id: w, category_id: food, amount: 80, date: T, exclude: true })?
+        assert budgets()?[0].spent == 30
+        assert try { let _ = save_budget(Budget { category_id: food, amount: 5, period: "month" }, T)?; false } catch { Bad { .. } => true, _ => false }
+        catch_up("2026-05-02")?
+        catch_up("2026-05-02")?
+        let all = budgets()?
+        assert all.len() == 2
+        assert all[0].spent == 30 && !all[0].repeats
+        assert all[1].start_date == "2026-05-01" && all[1].repeats && all[1].spent == 0
+    }
+}
+
+test "giao dịch định kỳ ghi bù đúng số lần, hoá đơn chờ bấm trả" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = wallet_named("Ví", 0)?
+        let cat = cat_named("Internet")?
+        let _ = save_schedule(Schedule { kind: "recurring", wallet_id: w, category_id: cat, amount: 10, freq: "month", start_date: "2026-01-31", max_count: 3 }, "2026-01-31")?
+        let bill = save_schedule(Schedule { kind: "bill", wallet_id: w, category_id: cat, amount: 7, freq: "month", start_date: "2026-01-05" }, "2026-01-31")?
+        catch_up("2026-02-27")?
+        assert tx_count()? == 0
+        catch_up("2026-12-31")?
+        catch_up("2026-12-31")?
+        let list = entries("2026-01-01", "2026-12-31", 0)?
+        assert list.len() == 3
+        assert list[2].date == "2026-02-28" && list[1].date == "2026-03-31" && list[0].date == "2026-04-30"
+        let due = schedule_by(bill)?
+        assert due.next_date == "2026-02-05"
+        post_schedule(due, "2026-02-04")?
+        assert schedule_by(bill)?.next_date == "2026-03-05"
+        assert tx_count()? == 4
+        // Sửa lịch vừa trả không được làm nó đến hạn lại.
+        let _ = save_schedule(schedule_by(bill)?, "2026-02-04")?
+        assert schedule_by(bill)?.next_date == "2026-03-05"
+    }
+}
+
+test "bỏ qua một kỳ hoá đơn: không ghi sổ, kỳ sau vẫn đúng ngày" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = wallet_named("Ví", 0)?
+        let bill = save_schedule(Schedule { kind: "bill", wallet_id: w, category_id: cat_named("Internet")?, amount: 79, freq: "month", start_date: "2026-01-31" }, "2026-01-31")?
+        assert schedule_by(bill)?.next_date == "2026-02-28"
+        skip_schedule(schedule_by(bill)?)?
+        assert tx_count()? == 0 && schedule_by(bill)?.next_date == "2026-03-31"
+        post_schedule(schedule_by(bill)?, "2026-03-31")?
+        assert tx_count()? == 1 && schedule_by(bill)?.next_date == "2026-04-30"
+    }
+}
+
+test "điều chỉnh số dư, xoá ví và gộp nhóm" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let a = wallet_named("A", 100)?
+        let b = wallet_named("B", 0)?
+        adjust(Adjust { wallet_id: a, balance: 40, today: T })?
+        assert balance(a)? == 40
+        assert report(T, T, 0)?.flows.expense == 0
+        let _ = transfer(Transfer { from: a, to: b, amount: 10, date: T })?
+        delete_wallet(a)?
+        assert balance(b)? == 10 && tx_count()? == 1
+        let pet = save_category(Category { name: "Mèo", icon: "paw-print", color: "#000000", kind: "expense" })?
+        let _ = spend(b, pet, 3, T)?
+        assert try { delete_category(pet, 0)?; false } catch { Bad { .. } => true, _ => false }
+        assert try { delete_category(pet, cat_named("Lương")?)?; false } catch { Bad { .. } => true, _ => false }
+        delete_category(pet, cat_named("Thú cưng")?)?
+        assert balance(b)? == 7
+        assert try { delete_category(special_id("debt")?, 0)?; false } catch { Bad { .. } => true, _ => false }
+    }
+}
+
+test "ô CSV không thành công thức" {
+    assert csv_cell("a\"b") == "\"a\"\"b\""
+    assert csv_cell("=1+1") == "\"'=1+1\""
+}
+
+test "ngân sách mọi ví bỏ qua ví không tính vào tổng" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let food = cat_named("Ăn uống")?
+        let shown = wallet_named("Chung", 0)?
+        let hidden = save_wallet(Wallet { name: "Riêng", icon: "wallet", color: "#000000", include_total: false })?
+        let _ = spend(shown, food, 10, T)?
+        let _ = spend(hidden, food, 5, T)?
+        let _ = save_budget(Budget { category_id: food, amount: 100, period: "month" }, T)?
+        assert budgets()?[0].spent == 10
+        let own = save_budget(Budget { category_id: food, wallet_id: hidden, amount: 100, period: "month" }, T)?
+        for b in budgets()? { if b.id == own { assert b.spent == 5 } }
+    }
+}
+
+test "ghi lại ai thêm, ai sửa, ai xoá" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        stamp("an@example.com", 1000)?
+        let w = wallet_named("Ví", 0)?
+        let id = spend(w, cat_named("Cà phê")?, 45_000, T)?
+        assert id > 1_000_000_000_000 && id < 9_007_199_254_740_991
+        assert entry(id)?.author == "an@example.com" && entry(id)?.created == 1000
+        assert changes(id)?.len() == 0
+        stamp("binh@example.com", 2000)?
+        let e = entry(id)?
+        // Lưu lại mà không đổi gì thì không tính là một lần sửa.
+        let _ = save_entry(Entry { id, wallet_id: w, category_id: e.category_id, amount: 45_000, date: T })?
+        assert changes(id)?.len() == 0
+        let _ = save_entry(Entry { id, wallet_id: w, category_id: e.category_id, amount: 54_000, date: T })?
+        delete_entry(id)?
+        let log = changes(id)?
+        assert log.len() == 2 && log[0].op == "delete" && log[1].op == "edit"
+        assert log[1].actor == "binh@example.com" && log[1].at == 2000
+        assert log[1].old.contains("45000") && log[0].old.contains("54000")
+    }
+}
+
+test "nâng cấp sổ bản đầu giữ nguyên dữ liệu" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        assert !needs_upgrade()?
+        sql.exec_script(SCHEMA_V1)?
+        sql.exec_script("INSERT INTO wallets(name, icon, color, kind, opening) VALUES('Cũ', 'wallet', '#000000', 'basic', 500); INSERT INTO categories(name, icon, color, kind, flow) VALUES('Ăn', 'utensils', '#000000', 'expense', -1); INSERT INTO transactions(wallet_id, category_id, amount, date) VALUES(1, 1, 200, '2026-03-01'), (1, 1, 100, '2026-03-01')")?
+        assert needs_upgrade()?
+        init_db()?
+        assert !needs_upgrade()?
+        assert balance(1)? == 200 && tx_count()? == 2
+        let list = entries(T, T, 0)?
+        assert list.len() == 0
+        let old = entries("2026-03-01", T, 0)?
+        assert old[0].id == 2 && old[1].id == 1 && old[0].author == ""
+        init_db()?
+        // Sổ cũ thiếu nhóm Tiền lãi thì được thêm vào, đúng một lần.
+        assert tx_count()? == 2 && categories()?.len() == 2 && special_id("interest")? > 0
+    }
+}
+
+test "chỉ thành viên hoặc chính máy chủ được vào" {
+    let m = read_members(" An@example.com = Anh , binh@example.com=Em,")?
+    assert m.len() == 2 && m[0].email == "an@example.com" && m[1].name == "Em"
+    assert identify("AN@example.com", true, "may.ts.net", m) == .Some("an@example.com")
+    assert identify("la@example.com", true, "may.ts.net", m) == .None
+    assert identify("la@example.com", false, "localhost:3000", m) == .None
+    assert identify("", false, "localhost:3000", m) == .Some("local")
+    assert identify("", false, "127.0.0.1:3000", m) == .Some("local")
+    // Thiết bị gắn tag hoặc Funnel không có tên, kể cả khi tự xưng Host là localhost.
+    assert identify("", true, "localhost", m) == .None
+    assert identify("", false, "trang-la.example:3000", m) == .None
+    assert identify("binh@example.com", true, "may.ts.net", read_members("")?) == .None
+    assert try { let _ = read_members("an@example.com")?; false } catch { Bad { .. } => true }
+}
+
+fn foreign(name: str, unit: str) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
+    save_wallet(Wallet { name: name.clone(), icon: "coins", color: "#d99a00", unit: unit.clone() })?
+}
+
+fn find_wallet(id: i64) -> Wallet needs { sql.Db } fails { sql.Error, Bad } {
+    for w in wallets("2026-12-31")? { if w.id == id { return w.clone() } }
+    fail Bad { msg: "không thấy ví" }
+}
+
+fn price(unit: str, date: str, p: i64) needs { sql.Db } fails { sql.Error, Bad } {
+    save_rate(Rate { unit: unit.clone(), date: date.clone(), price: p })?
+}
+
+test "nhân chia không tràn số" {
+    assert mul_div(1, 10, 3) == 3
+    assert mul_div(2, 10, 3) == 6
+    assert mul_div(3, 10, 3) == 10
+    assert mul_div(0, 10, 3) == 0
+    assert mul_div(7, 0, 9) == 0
+    assert mul_div(9_999_999_999_999, 10_000_000_000_000, 10_000_000_000_000) == 9_999_999_999_999
+    assert mul_div(5_000_000_000, 10_000_000_000_000, 10_000_000_000) == 5_000_000_000_000
+}
+
+test "mua bán vàng: vốn bình quân, đã lời và đang lời" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let cash = wallet_named("Tiền", 100_000_000)?
+        let gold = foreign("Nhẫn", "NHAN")?
+        price("NHAN", "2026-03-01", 14_000_000)?
+        let _ = transfer(Transfer { from: cash, to: gold, amount: 30_000_000, received: 2_000, date: "2026-03-01" })?
+        let _ = transfer(Transfer { from: cash, to: gold, amount: 16_500_000, received: 1_000, date: "2026-03-05" })?
+        assert find_wallet(gold)?.cost == 46_500_000
+        let _ = transfer(Transfer { from: gold, to: cash, amount: 1_000, received: 17_000_000, date: "2026-03-10" })?
+        price("NHAN", "2026-03-15", 17_000_000)?
+        let w = find_wallet(gold)?
+        assert w.balance == 2_000 && w.cost == 31_000_000 && w.realized == 1_500_000 && w.value == 34_000_000
+        // Mua bán vàng không phải thu chi; phần lời 4,5 triệu nằm ở dòng tỷ giá.
+        let r = report("2026-03-01", "2026-03-31", 0)?
+        assert r.flows.income == 0 && r.flows.expense == 0 && r.flows.inflow == r.flows.outflow
+        assert r.opening == 100_000_000 && r.fx == 4_500_000 && r.ending == 104_500_000
+        assert try { let _ = transfer(Transfer { from: cash, to: gold, amount: 5, date: T })?; false } catch { Bad { .. } => true, _ => false }
+        // Sửa lần mua đầu thành 32 triệu thì vốn đổi theo.
+        let first = entries("2026-03-01", "2026-03-01", gold)?
+        let _ = transfer(Transfer { id: first[0].group_id, from: cash, to: gold, amount: 32_000_000, received: 2_000, date: "2026-03-01" })?
+        let e = find_wallet(gold)?
+        assert e.cost + 17_000_000 - e.realized == 48_500_000
+    }
+}
+
+test "ngoại tệ: giá ngày giao dịch, đổi chéo, ngày thiếu giá" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let cash = wallet_named("Tiền", 50_000_000)?
+        let usd = foreign("USD", "USD")?
+        let eur = foreign("EUR", "EUR")?
+        let _ = transfer(Transfer { from: cash, to: usd, amount: 26_100_000, received: 100_000, date: "2026-03-01" })?
+        let food = cat_named("Ăn uống")?
+        let meal = spend(usd, food, 1_050, "2026-03-10")?
+        assert entry(meal)?.vnd == 0
+        // Giá đầu tiên áp cho cả ngày trước đó; giá sau chỉ áp từ ngày của nó.
+        price("USD", "2026-03-12", 26_000)?
+        assert entry(meal)?.vnd == 273_000
+        price("USD", "2026-03-20", 27_000)?
+        assert entry(meal)?.vnd == 273_000
+        price("USD", "2026-03-08", 25_000)?
+        assert entry(meal)?.vnd == 262_500
+        delete_rate("USD", "2026-03-08")?
+        assert entry(meal)?.vnd == 273_000
+        let r = report("2026-03-01", "2026-03-31", 0)?
+        assert r.flows.expense == 273_000 && r.ending == 23_900_000 + 26_716_500
+        assert r.opening + r.flows.inflow - r.flows.outflow + r.fx == r.ending
+        // Báo cáo riêng ví USD tính bằng cent.
+        let own = report("2026-03-01", "2026-03-31", usd)?
+        assert own.flows.expense == 1_050 && own.ending == 98_950 && own.fx == 0
+        let _ = transfer(Transfer { from: usd, to: eur, amount: 50_000, received: 42_500, date: "2026-03-21" })?
+        assert find_wallet(eur)?.balance == 42_500 && find_wallet(eur)?.cost == 13_500_000
+        // Giá tự lấy không đè giá nhập tay, không nhận cú nhảy vô lý.
+        save_rate(Rate { unit: "USD", date: "2026-03-20", price: 26_500, source: "vcb" })?
+        assert price_on("USD", "2026-03-20")? == 27_000
+        assert try { save_rate(Rate { unit: "USD", date: "2026-03-22", price: 270, source: "vcb" })?; false } catch { Bad { .. } => true, _ => false }
+        // Ví đã có giao dịch thì khoá loại tiền.
+        assert try { let _ = save_wallet(Wallet { id: usd, name: "x", icon: "coins", color: "#000000", unit: "EUR" })?; false } catch { Bad { .. } => true, _ => false }
+        // Bán nhiều hơn số đang có không làm giá vốn âm.
+        let _ = transfer(Transfer { from: eur, to: cash, amount: 50_000, received: 15_000_000, date: "2026-03-22" })?
+        assert find_wallet(eur)?.cost == 0 && find_wallet(eur)?.balance == -7_500
+        assert plain_amount(-7_505, "EUR")? == "-75.05" && plain_amount(5, "SJC")? == "0.005" && plain_amount(1_234, "VND")? == "1234"
+    }
+}
+
+fn book(wallet: i64, payout: str, on_end: str) -> Deposit {
+    Deposit { wallet_id: wallet, name: "Sổ", principal: 100_000_000, rate: 600, early_rate: 10, start_date: "2026-01-01", term: 6, payout: payout.clone(), on_end: on_end.clone() }
+}
+
+test "sổ tiết kiệm đáo hạn trả về ví, tự gửi tiếp" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = wallet_named("ABC", 150_000_000)?
+        let id = save_deposit(book(w, "end", "close"), "2026-01-01", false)?
+        assert deposit(id)?.expect == 2_975_342 && deposit(id)?.end_date == "2026-07-01"
+        assert find_wallet(w)?.locked == 100_000_000 && balance(w)? == 150_000_000
+        // Chỉ còn 50 triệu dùng được nên không mở thêm sổ 100 triệu.
+        assert try { let _ = save_deposit(book(w, "end", "close"), "2026-01-01", false)?; false } catch { Bad { .. } => true, _ => false }
+        catch_up("2026-06-30")?
+        assert tx_count()? == 0
+        catch_up("2026-07-05")?
+        catch_up("2026-07-05")?
+        let r = report("2026-07-01", "2026-07-01", 0)?
+        assert r.flows.income == 2_975_342 && r.ending == 152_975_342
+        assert deposit(id)?.closed_date == "2026-07-01" && find_wallet(w)?.locked == 0
+        let again = save_deposit(Deposit { start_date: "2026-07-01", ..book(w, "end", "all") }, "2026-07-01", false)?
+        catch_up("2027-01-01")?
+        let list = deposits()?
+        assert list.len() == 3 && list[0].parent_id == again && list[0].review
+        assert list[0].principal == 100_000_000 + interest_of(100_000_000, 600, 184) && list[0].start_date == "2027-01-01"
+    }
+}
+
+test "tất toán sớm, rút một phần, lãi tháng và lãi trả trước" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = wallet_named("ABC", 100_000_000)?
+        assert interest_of(100_000_000, 10, 90) == 24_658
+        let a = save_deposit(book(w, "end", "close"), "2026-01-01", false)?
+        withdraw(a, Withdraw { amount: 40_000_000, interest: interest_of(40_000_000, 10, 90), date: "2026-04-01", today: "2026-04-01" })?
+        assert deposit(a)?.principal == 60_000_000 && deposit(a)?.expect == interest_of(60_000_000, 600, 181)
+        assert balance(w)? == 100_000_000
+        assert find_wallet(w)?.balance == 100_009_863
+        withdraw(a, Withdraw { amount: 60_000_000, interest: 14_795, date: "2026-04-01", today: "2026-04-01" })?
+        assert find_wallet(w)?.balance == 100_024_658 && find_wallet(w)?.locked == 0
+        delete_deposit(a)?
+        assert find_wallet(w)?.balance == 100_000_000
+        // Lãi tháng: tất toán sớm phải hoàn phần đã nhận dư.
+        let m = save_deposit(book(w, "month", "close"), "2026-01-01", false)?
+        catch_up("2026-03-10")?
+        assert deposit(m)?.paid == interest_of(100_000_000, 600, 31) + interest_of(100_000_000, 600, 28)
+        withdraw(m, Withdraw { amount: 100_000_000, interest: 20_000, date: "2026-03-10", today: "2026-03-10" })?
+        assert find_wallet(w)?.balance == 100_020_000 && deposit(m)?.earned == 20_000
+        delete_deposit(m)?
+        // Lãi tháng chạy hết kỳ.
+        let n = save_deposit(book(w, "month", "principal"), "2026-01-01", false)?
+        catch_up("2026-07-01")?
+        assert find_wallet(w)?.locked == 100_000_000 && deposits()?.len() == 2
+        assert deposit(n)?.earned - 2_975_342 < 6 && 2_975_342 - deposit(n)?.earned < 6
+        for d in deposits()? { delete_deposit(d.id)? }
+        // Trả trước: ghi ngay hôm gửi; sửa lãi suất thì khoản đó đổi theo.
+        let u = save_deposit(book(w, "start", "close"), "2026-01-01", false)?
+        assert find_wallet(w)?.balance == 102_975_342 && deposit(u)?.expect == 0
+        let _ = save_deposit(Deposit { id: u, rate: 300, ..book(w, "start", "close") }, "2026-01-01", false)?
+        assert find_wallet(w)?.balance == 101_487_671
+        delete_deposit(u)?
+        // Nhập sổ đã gửi từ trước: lãi các tháng cũ coi như đã nằm trong số dư.
+        let p = save_deposit(book(w, "month", "close"), "2026-03-15", true)?
+        assert find_wallet(w)?.balance == 100_000_000 && deposit(p)?.next_date == "2026-04-01" && deposit(p)?.paid > 0
+        assert try { let _ = save_deposit(book(w, "end", "close"), "2026-07-01", false)?; false } catch { Bad { .. } => true, _ => false }
+    }
+}
+
+test "loại tiền không có số lẻ, giá tính cho 100 đơn vị" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let cash = wallet_named("Tiền", 50_000_000)?
+        let jpy = foreign("Yên", "JPY")?
+        let food = cat_named("Ăn uống")?
+        let meal = spend(jpy, food, 1_250, "2026-03-10")?
+        assert entry(meal)?.vnd == 0
+        // Bảng Vietcombank ghi 155,90 ₫ một yên; bộ lấy giá gửi thành 15590 ₫ cho 100 yên.
+        save_rate(quoted(Quote { unit: "JPY", date: "2026-03-12", price: 15_590, source: "vcb", per: 100 })?)?
+        assert price_on("JPY", "2026-03-12")? == 15_590
+        assert entry(meal)?.vnd == 194_875
+        let _ = transfer(Transfer { from: cash, to: jpy, amount: 1_600_000, received: 10_000, date: "2026-03-12" })?
+        let w = find_wallet(jpy)?
+        assert w.balance == 8_750 && w.value == 1_364_125
+        assert plain_amount(1_250, "JPY")? == "1250"
+        let r = report("2026-03-01", "2026-03-31", 0)?
+        assert r.opening + r.flows.inflow - r.flows.outflow + r.fx == r.ending
+        let own = report("2026-03-01", "2026-03-31", jpy)?
+        assert own.flows.expense == 1_250 && own.ending == 8_750
+        // Đổi thẳng giữa hai loại ngoại tệ.
+        let cny = foreign("Tệ", "CNY")?
+        let _ = transfer(Transfer { from: jpy, to: cny, amount: 5_000, received: 20_150, date: "2026-03-13" })?
+        assert find_wallet(cny)?.balance == 20_150 && find_wallet(cny)?.cost == 779_500
+    }
+}
+
+test "giá gửi lên: giữ số lẻ, giá cũ không đổi nghĩa, loại tiền lạ bị từ chối" {
+    assert quoted(Quote { unit: "KRW", date: T, price: 1_879, per: 100 })?.price == 1_879
+    assert quoted(Quote { unit: "CNY", date: T, price: 384_515, per: 100 })?.price == 3_845
+    assert quoted(Quote { unit: "IDR", date: T, price: 162, per: 100 })?.price == 1_620
+    // Bản lấy giá cũ và giá nhập tay không gửi `per`.
+    assert quoted(Quote { unit: "USD", date: T, price: 25_840 })?.price == 25_840
+    for bad in ["XYZ", "usd", "", "US", "USDT", "2|1", "VND|"] { assert try { let _ = unit_of(bad)?; false } catch { Bad { .. } => true } }
+    let n: i64 = 0
+    for line in CURRENCIES.lines() {
+        if line == "" { continue }
+        let cells: Vec<str> = line.split("|")
+        assert cells.len() == 4 && cells[3] != ""
+        assert cells[1] == "0" || cells[1] == "2" || cells[1] == "3"
+        let u = unit_of(cells[0])?
+        assert u.lot == 1 || u.lot == 100 || u.lot == 1000
+        n += 1
+    }
+    assert n > 100
+}
+
+test "loại tiền chưa có ví chỉ giữ giá tự lấy mới nhất" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        for d in ["2026-03-01", "2026-03-02", "2026-03-03"] {
+            for u in ["USD", "THB"] { save_rate(Rate { unit: u.clone(), date: d.clone(), price: 26_000, source: "vcb" })? }
+        }
+        price("THB", "2026-03-02", 25_500)?
+        assert rates("USD")?.len() == 3 && rates("THB")?.len() == 2
+        save_rate(Rate { unit: "THB", date: "2026-03-04", price: 26_000, source: "vcb" })?
+        assert rates("THB")?.len() == 2 && price_on("THB", "2026-03-02")? == 25_500
+        let _ = foreign("Baht", "THB")?
+        save_rate(Rate { unit: "THB", date: "2026-03-05", price: 26_000, source: "vcb" })?
+        assert rates("THB")?.len() == 3
+    }
+}
+
+test "lược đồ 5 đổi khoá cũ sang tiếng Anh, thao tác cũ gửi muộn vẫn vào đúng chỗ" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        sql.exec_script("INSERT INTO settings(key, value) VALUES('vi:an@example.com', '7'), ('daily', '1'); INSERT INTO rates(unit, date, price, source) VALUES('USD', '2026-03-01', 25000, 'tay'), ('USD', '2026-03-02', 25100, 'vcb'); INSERT INTO pushed(key, push_id) VALUES('no/5/2026-03-01/truoc', 1), ('hoa-don/5/2026-03-01/dung', 1), ('tiet-kiem/5/2026-03-01/dung', 1), ('the/5/2026-03-01/truoc', 1), ('ngan-sach/5/2026-03-01/900/gan', 1), ('ngan-sach/5/2026-03-01/900/het', 1)")?
+        sql.exec_script(SCHEMA_V5)?
+        assert sql"SELECT group_concat(key || '=' || value) FROM (SELECT key, value FROM settings ORDER BY key)".scalar<str>()? == "daily=1,default_wallet:an@example.com=7"
+        assert sql"SELECT group_concat(source) FROM (SELECT source FROM rates ORDER BY date)".scalar<str>()? == "manual,vcb"
+        assert sql"SELECT group_concat(key) FROM (SELECT key FROM pushed ORDER BY key)".scalar<str>()? == "bill/5/2026-03-01/due,budget/5/2026-03-01/900/full,budget/5/2026-03-01/900/near,card/5/2026-03-01/before,debt/5/2026-03-01/before,deposit/5/2026-03-01/due"
+        save_setting(Setting { key: "vi:an@example.com", value: "9" })?
+        assert sql"SELECT value FROM settings WHERE key = 'default_wallet:an@example.com'".scalar<str>()? == "9"
+        save_rate(Rate { unit: "USD", date: "2026-03-03", price: 25200, source: "tay" })?
+        assert sql"SELECT source FROM rates WHERE date = '2026-03-03'".scalar<str>()? == "manual"
+    }
+}

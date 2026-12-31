@@ -1,0 +1,283 @@
+/// Gộp những gì điện thoại ghi lúc mất mạng, và khôi phục từ lịch sử.
+///
+/// Điện thoại giữ một bản sổ, áp thao tác lên bản đó rồi xếp hàng chờ gửi. Máy chủ áp lại từng thao tác
+/// theo đúng thứ tự. Quy tắc khi đụng nhau: không mất gì, sửa sau thắng, xoá thắng sửa, chỗ lạ thì báo.
+namespace ledger
+
+/// `at` là lúc ghi (mili giây), `day` là ngày trên điện thoại, `base` là `rev` của bản sổ mà máy đã thấy.
+@derive(std.Json)
+pub struct Op { pub id: i64, pub method: str, pub path: str, pub body: str = "", pub at: i64, pub day: str, pub base: i64 }
+
+@derive(std.Json)
+pub struct Batch { pub schema: i64, pub device: str, pub ops: Vec<Op> }
+
+@derive(std.Json, sql.Row)
+pub struct Merged { pub id: i64, pub error: str }
+
+@derive(std.Json, sql.Row)
+pub struct Notice { pub id: i64, pub at: i64, pub who: str, pub kind: str, pub text: str, pub path: str, pub body: str }
+
+@derive(std.Json)
+priv struct Target { id: i64 = 0 }
+
+/// Chỉ ra đúng một bản cũ trong lịch sử. Không dùng mã của dòng lịch sử vì mỗi máy đánh số một khác.
+@derive(std.Json)
+pub struct Version { pub row_id: i64, pub at: i64, pub op: str }
+
+/// Nội dung một giao dịch trong lịch sử. Bản cũ hơn thiếu vài trường nên tất cả đều có giá trị mặc định.
+@derive(std.Json)
+priv struct Past {
+    wallet_id: i64, category_id: i64, amount: i64, note: str = "", date: str, person: str = "", phone: str = "",
+    due: str = "", remind: i64 = 0, event_id: i64 = 0, exclude: i64 = 0, ref_id: i64 = 0, group_id: i64 = 0,
+    vnd: i64 = 0, deposit_id: i64 = 0, author: str = "", created: i64 = 0,
+}
+
+pub fn notices(who: str) -> Vec<Notice> needs { sql.Db } fails { sql.Error } {
+    let mark: str = ",$who,"
+    sql"SELECT id, at, who, kind, text, path, body FROM notices WHERE instr(seen, $mark) = 0 ORDER BY at DESC, id".query_as<Notice>()?
+}
+
+pub fn see_notice(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE notices SET seen = seen || (SELECT actor FROM ctx) || ',' WHERE id = $id".exec()?
+}
+
+/// Để lại lời nhắn cho cả hai người.
+pub fn notice(kind: str, text: str, path: str, body: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO notices(id, at, who, kind, text, path, body) VALUES(${new_id()?}, (SELECT at FROM ctx), (SELECT actor FROM ctx), $kind, $text, $path, $body)".exec()?
+}
+
+/// Nhóm đã bị xoá ở máy khác trong lúc máy này còn dùng: theo nhóm được gộp sang, không thì về nhóm "khác".
+pub fn moved_category(id: i64) -> Category needs { sql.Db } fails { sql.Error, Bad } {
+    let into: i64 = sql"SELECT coalesce(max(into_id), 0) FROM merged WHERE id = $id".scalar<i64>()?
+    let found: Option<Category> = sql"SELECT id, name, icon, color, kind, flow, parent_id, special FROM categories WHERE id = $into".query_opt<Category>()?
+    if found is .Some(c) { return c.clone() }
+    let old: str = sql"SELECT coalesce((SELECT old FROM history WHERE tbl = 'categories' AND row_id = $id AND op = 'delete' ORDER BY id DESC LIMIT 1), '')".scalar<str>()?
+    if old == "" { fail Bad { msg: "Chưa chọn nhóm" } }
+    let was: Gone = std.json.decode<Gone>(old) catch { _ => fail Bad { msg: "Chưa chọn nhóm" } }
+    let to: i64 = special_id(if was.kind == "income" { "other_in" } else { "other_out" })?
+    let c: Category = category(to)?
+    notice("category", "Nhóm ${was.name} đã bị xoá ở máy khác, nên khoản ghi lúc mất mạng được đưa vào ${c.name}.", "", "")?
+    c
+}
+
+@derive(std.Json)
+priv struct Gone { name: str, kind: str }
+
+/// Bảng mà route này sửa (khi nội dung có `id`) hoặc xoá.
+priv fn edits(route: u32) -> str {
+    match route {
+        4u32 | 6u32 => "transactions", 8u32 => "wallets", 10u32 => "categories", 12u32 => "budgets", 14u32 => "events",
+        16u32 => "schedules", 25u32 => "deposits", 32u32 => "plans", 35u32 => "plan_lines", _ => "",
+    }
+}
+priv fn removes(route: u32) -> str {
+    match route {
+        5u32 => "transactions", 9u32 => "wallets", 11u32 => "categories", 13u32 => "budgets", 15u32 => "events",
+        17u32 => "schedules", 26u32 => "deposits", 33u32 => "plans", 36u32 => "plan_lines", _ => "",
+    }
+}
+
+priv fn alive(tbl: str, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM ${sql.ident(tbl)} WHERE id = $id".scalar<i64>()? > 0
+}
+
+/// Cất bản sửa thua cuộc vào lịch sử, để vẫn xem và lấy lại được.
+priv fn keep_late(c: Call, tbl: str, id: i64) needs { sql.Db } fails { sql.Error, Bad } {
+    let old: str = c.body.clone()
+    if c.route == 6u32 {
+        let t: Transfer = decode<Transfer>(c)?
+        old = std.json.encode(Past { wallet_id: t.from, category_id: special_id("transfer_out")?, amount: t.amount, note: t.note, date: t.date, exclude: if t.exclude { 1 } else { 0 }, group_id: t.id })
+    }
+    if c.route == 4u32 {
+        let e: Entry = decode<Entry>(c)?
+        old = std.json.encode(Past { wallet_id: e.wallet_id, category_id: e.category_id, amount: e.amount, note: e.note, date: e.date, person: e.person, phone: e.phone, due: e.due, remind: e.remind, event_id: e.event_id, exclude: if e.exclude { 1 } else { 0 }, ref_id: e.ref_id })
+    }
+    let _ = sql"INSERT INTO history(tbl, row_id, op, actor, at, old) VALUES($tbl, $id, 'late', (SELECT actor FROM ctx), (SELECT at FROM ctx), $old)".exec()?
+}
+
+/// Xử lý các trường hợp đụng nhau. Trả về true nếu thao tác không cần áp nữa.
+priv fn settled(c: Call, op: Op) -> bool needs { sql.Db } fails { sql.Error, Bad } {
+    let gone: str = removes(c.route)
+    if gone != "" {
+        let id: i64 = number(c.a)?
+        if !alive(gone, id)? { return true }
+        // Xoá ví kéo theo mọi giao dịch, kể cả khoản máy kia vừa ghi mà người xoá chưa thấy. Khi đó giữ ví lại.
+        if c.route == 9u32 {
+            let unseen: i64 = sql"SELECT count(*) FROM transactions WHERE wallet_id = $id AND rev > ${op.base} AND author <> 'auto' AND rev NOT IN (SELECT rev FROM ops WHERE device = (SELECT device FROM ctx))".scalar<i64>()?
+            if unseen > 0 { fail Bad { msg: "Ví này vừa có khoản mới từ máy khác nên chưa xoá. Hãy xem lại rồi xoá nếu vẫn muốn." } }
+        }
+        return false
+    }
+    // Kỳ này máy kia đã trả hoặc đã bỏ qua rồi thì thôi, kẻo bỏ qua nhầm sang kỳ sau.
+    if c.route == 49u32 {
+        let due: str = decode<Pay>(c)?.due
+        let s: Schedule = schedule_by(number(c.a)?)?
+        return due != "" && s.next_date != due && s.last_date >= due
+    }
+    if c.route == 18u32 {
+        let due: str = decode<Pay>(c)?.due
+        let s: Schedule = schedule_by(number(c.a)?)?
+        if due == "" || s.next_date == due || s.last_date < due { return false }
+        // Máy kia bỏ qua kỳ này nhưng máy này chọn lưu: vẫn ghi, vì đây là khoản có người chủ ý lưu.
+        if !period_recorded(s, due)? {
+            record_period(s, due, clean_date(decode<Pay>(c)?.today)?)?
+            return true
+        }
+        let name: str = if s.note == "" { category(s.category_id)?.name } else { s.note.clone() }
+        notice("paid", "$name kỳ ${due[8..10]}/${due[5..7]} được trả ở cả hai máy khi chưa đồng bộ. App chỉ ghi một lần.", "", "")?
+        return true
+    }
+    let tbl: str = edits(c.route)
+    if tbl == "" { return false }
+    let id: i64 = decode<Target>(c)?.id
+    if id == 0 { return false }
+    if !alive(tbl, id)? {
+        let removed: i64 = sql"SELECT count(*) FROM history WHERE tbl = $tbl AND row_id = $id AND op = 'delete'".scalar<i64>()?
+        if removed == 0 { fail Bad { msg: "Mục này không còn tồn tại" } }
+        keep_late(c, tbl, id)?
+        notice("deleted", "Một mục vừa được sửa lúc mất mạng thì máy kia đã xoá. App theo lần xoá; bản sửa còn trong Lịch sử thay đổi.", "", "")?
+        return true
+    }
+    // Chỉ là đụng nhau khi lần sửa kia tới máy chủ mà điện thoại này chưa thấy.
+    let last: i64 = sql"SELECT coalesce(max(at), 0) FROM history WHERE tbl = $tbl AND op = 'edit' AND actor <> 'auto' AND rev > ${op.base} AND (row_id = $id OR ($tbl = 'transactions' AND row_id IN (SELECT id FROM transactions WHERE group_id = $id)))".scalar<i64>()?
+    if last <= op.at { return false }
+    keep_late(c, tbl, id)?
+    true
+}
+
+/// Những việc phải làm ở máy chủ, không xếp hàng được.
+priv fn queueable(route: u32) -> bool {
+    match route { 0u32 | 20u32 | 41u32 | 42u32 | 43u32 | 44u32 | 45u32 | 47u32 | 48u32 => false, _ => true }
+}
+
+priv fn begin_late(op: Op, device: str, who: str, at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE ctx SET actor = $who, at = $at, rev = rev + 1, seed = ${op.id}, n = 0, late = 1, base = ${op.base}, device = $device WHERE id = 1".exec()?
+}
+
+priv fn finish(op: Op, error: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO ops(id, device, who, at, rev, error) SELECT ${op.id}, device, actor, at, rev, $error FROM ctx WHERE id = 1".exec()?
+    let _ = sql"UPDATE ctx SET late = 0, seed = 0 WHERE id = 1".exec()?
+}
+
+/// Áp một thao tác từ điện thoại, đúng một lần dù gửi lại bao nhiêu lần. Trả về lý do nếu không ghi được;
+/// khi đó nội dung được cất vào một lời nhắn để nhập lại, không mất. `now` là giờ máy chủ.
+pub fn apply_op(op: Op, device: str, who: str, now: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let seen: Option<Merged> = sql"SELECT id, error FROM ops WHERE id = ${op.id}".query_opt<Merged>()?
+    if seen is .Some(m) { return m.error.clone() }
+    // Đồng hồ điện thoại chạy nhanh thì lấy giờ máy chủ, kẻo mọi lần sửa sau đó đều thua.
+    let at: i64 = if op.at <= 0 || op.at > now + 300_000 { now } else { op.at }
+    let why: str = try {
+        let c: Call = find_call(op.method, op.path, op.body)?
+        if !queueable(c.route) { fail Bad { msg: "Việc này cần có mạng" } }
+        daily(sane_day(op.day, now)?, at)?
+        sql.tx_write(|mut tx: sql.Tx| {
+            provide { sql.InTx(tx.id()) } {
+                begin_late(op, device, who, at)?
+                if !settled(c, op)? { let _ = change(c)? }
+                finish(op, "")?
+            }
+        })?
+        return ""
+    } catch {
+        Bad { msg } => msg,
+        sql.Error.UniqueViolation | sql.Error.Constraint | sql.Error.ForeignKeyViolation | sql.Error.Decode => "Dữ liệu không khớp với sổ",
+        _ => ?,
+    }
+    sql.tx_write(|mut tx: sql.Tx| {
+        provide { sql.InTx(tx.id()) } {
+            begin_late(op, device, who, at)?
+            notice("rejected", why, op.path, op.body)?
+            finish(op, why)?
+        }
+    })?
+    why
+}
+
+/// Bỏ dấu vết các thao tác cũ trong `ops`, bảng này lớn bằng một nửa bảng giao dịch mà không ai xem. Chỉ bỏ
+/// khi chính điện thoại đó đã thấy kết quả (`rev` không quá `base` của mọi thao tác nó vừa gửi), vì từ lúc ấy nó
+/// không gửi lại thao tác đó nữa. Chừa thêm 100 lần ghi và 30 ngày cho chắc.
+pub fn forget_ops(b: Batch, now: i64) needs { sql.Db } fails { sql.Error } {
+    if b.ops.len() == 0 { return }
+    let seen: i64 = b.ops[0].base
+    for op in b.ops { if op.base < seen { seen = op.base } }
+    let _ = sql"DELETE FROM ops WHERE device = ${b.device} AND rev < ${seen - 100} AND at < ${now - 2_592_000_000}".exec()?
+}
+
+/// Ngày của điện thoại, nhưng không quá ngày mai theo giờ Việt Nam: đồng hồ sai không được làm app ghi
+/// trước hàng loạt giao dịch định kỳ.
+pub fn sane_day(day: str, now: i64) -> str fails { Bad } {
+    let limit: str = std.time.format_date(std.time.add_days(read_date("1971-01-01")?, (now + 25_200_000) / 86_400_000 - 365 + 1))
+    let want: str = clean_date(day)?
+    if want > limit { limit } else { want }
+}
+
+/// Lấy lại một bản cũ: khoản đã xoá trở về với đúng mã cũ, cả bộ chuyển tiền hoặc cả các lần trả nợ
+/// bị xoá cùng lúc; bản trước khi sửa thì ghi đè lên bản hiện tại.
+pub fn restore(v: Version) needs { sql.Db } fails { sql.Error, Bad } {
+    let log: Vec<Change> = sql"SELECT id, row_id, op, actor, at, old FROM history WHERE tbl = 'transactions' AND op = ${v.op} AND at = ${v.at} ORDER BY id".query_as<Change>()?
+    let found: Option<u64> = log.find_index { x => x.row_id == v.row_id }
+    let first: u64 = found ?? fail Bad { msg: "Không tìm thấy bản cũ này" }
+    let main: Past = past_of(log[first].old)?
+    if v.op != "delete" {
+        if !alive("transactions", v.row_id)? { fail Bad { msg: "Giao dịch đã bị xoá, hãy khôi phục nó trước" } }
+        if main.group_id != 0 { fail Bad { msg: "Chuyển tiền không quay lại bản cũ được, hãy sửa tay" } }
+        let _ = save_entry(Entry { id: v.row_id, wallet_id: main.wallet_id, category_id: main.category_id, amount: main.amount, note: main.note, date: main.date, person: main.person, phone: main.phone, due: main.due, remind: main.remind, event_id: main.event_id, exclude: main.exclude == 1, ref_id: main.ref_id })?
+        return
+    }
+    if alive("transactions", v.row_id)? { fail Bad { msg: "Giao dịch này đang có trong sổ" } }
+    if main.ref_id != 0 && !alive("transactions", main.ref_id)? { fail Bad { msg: "Khoản nợ gốc đã bị xoá, hãy khôi phục khoản đó trước" } }
+    for x in log {
+        let p: Past = past_of(x.old)?
+        let same: bool = x.row_id == v.row_id || (main.group_id != 0 && p.group_id == main.group_id) || p.ref_id == v.row_id
+        if !same || alive("transactions", x.row_id)? { continue }
+        if !alive("wallets", p.wallet_id)? { fail Bad { msg: "Ví của giao dịch này đã bị xoá" } }
+        if !alive("categories", p.category_id)? { fail Bad { msg: "Nhóm của giao dịch này đã bị xoá" } }
+        let vnd: i64 = if p.vnd != 0 { p.vnd } else { priced(p.wallet_id, p.amount, p.date)? }
+        let _ = sql"INSERT INTO transactions(id, wallet_id, category_id, amount, vnd, note, date, person, phone, due, remind, event_id, exclude, ref_id, group_id, deposit_id, author, created) VALUES(${x.row_id}, ${p.wallet_id}, ${p.category_id}, ${p.amount}, $vnd, ${p.note}, ${p.date}, ${p.person}, ${p.phone}, ${p.due}, ${p.remind}, ${p.event_id}, ${p.exclude}, ${p.ref_id}, ${p.group_id}, ${p.deposit_id}, ${p.author}, ${p.created})".exec()?
+    }
+}
+
+priv fn past_of(raw: str) -> Past fails { Bad } {
+    std.json.decode<Past>(raw) catch { _ => fail Bad { msg: "Bản cũ này không đọc được" } }
+}
+
+/// Cỡ trang của SQLite, đọc từ đầu file.
+fn page_size(image: [u8]) -> u64 { if image.len < 100 { 4096 } else { image[16].to_u64() * 256 + image[17].to_u64() } }
+
+/// Dấu vân tay từng trang của một bản sổ, nối liền nhau, mỗi trang 16 chữ số hex.
+pub fn page_marks(image: [u8]) -> str {
+    let size: u64 = page_size(image)
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at + size <= image.len {
+        out.push_hex(std.hash.wyhash(image[at..at + size], 0u64), 16, .Lower)
+        at += size
+    }
+    std.bytes.to_str(out) ?? ""
+}
+
+/// Gói các trang mà điện thoại chưa có: độ dài phần đầu, phần đầu dạng JSON, cỡ trang, tổng số trang,
+/// số trang gửi kèm, rồi từng cặp số thứ tự và nội dung. Mọi số là u32, byte thấp trước.
+pub fn pack_pages(head: str, image: [u8], marks: str) -> Vec<u8> {
+    let size: u64 = page_size(image)
+    let total: u64 = image.len / size
+    let have: Vec<u8> = std.bytes.of_str(marks)
+    let mine: Vec<u8> = std.bytes.of_str(page_marks(image))
+    let out: Vec<u8> = []
+    out.push_u32_le(head.len().to_u32())
+    out.push_str(head)
+    out.push_u32_le(size.to_u32())
+    out.push_u32_le(total.to_u32())
+    let slot: u64 = out.len()
+    out.push_u32_le(0u32)
+    let sent: u32 = 0u32
+    for i in 0..total {
+        let a: u64 = i * 16
+        if a + 16 <= have.len() && std.bytes.eq(have.view_range(a, a + 16), mine.view_range(a, a + 16)) { continue }
+        out.push_u32_le(i.to_u32())
+        out.push_bytes(image[i * size..(i + 1) * size])
+        sent += 1u32
+    }
+    out.put_u32_le(slot, sent)
+    out
+}

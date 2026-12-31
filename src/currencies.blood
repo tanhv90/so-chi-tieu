@@ -1,0 +1,162 @@
+/// Các loại ngoại tệ app hiểu. Thêm loại mới thì thêm một dòng ở đây; không cần sửa chỗ nào khác, vì giao
+/// diện nhận chính danh sách này lúc dựng ảnh (xem `currencies.js` trong Dockerfile).
+namespace ledger
+
+/// Mỗi dòng: mã, số chữ số lẻ, giá tính cho bao nhiêu đơn vị, tên. Đồng tiền nhỏ có giá tính cho 100 hay
+/// 1000 đơn vị, vì giá lưu bằng số đồng nguyên: 1 won là 18,79 ₫, làm tròn thành 19 ₫ thì lệch hơn 1%.
+/// Không đổi hai con số của loại tiền đã có người dùng: số dư và giá đã lưu sẽ bị hiểu sai.
+const CURRENCIES: str = r#"
+USD|2|1|Đô la Mỹ
+EUR|2|1|Euro
+JPY|0|100|Yên Nhật
+CNY|2|1|Nhân dân tệ Trung Quốc
+KRW|0|100|Won Hàn Quốc
+THB|2|100|Baht Thái Lan
+SGD|2|1|Đô la Singapore
+TWD|2|100|Đô la Đài Loan
+HKD|2|1|Đô la Hồng Kông
+AUD|2|1|Đô la Úc
+GBP|2|1|Bảng Anh
+CAD|2|1|Đô la Canada
+MYR|2|1|Ringgit Malaysia
+IDR|0|1000|Rupiah Indonesia
+PHP|2|100|Peso Philippines
+KHR|0|1000|Riel Campuchia
+LAK|0|1000|Kíp Lào
+MMK|0|1000|Kyat Myanmar
+CHF|2|1|Franc Thuỵ Sĩ
+NZD|2|1|Đô la New Zealand
+INR|2|100|Rupee Ấn Độ
+AED|2|1|Dirham UAE
+AFN|2|100|Afghani Afghanistan
+ALL|2|100|Lek Albania
+AMD|2|100|Dram Armenia
+AOA|2|100|Kwanza Angola
+ARS|2|1000|Peso Argentina
+AWG|2|1|Florin Aruba
+AZN|2|1|Manat Azerbaijan
+BAM|2|1|Mark Bosnia
+BBD|2|1|Đô la Barbados
+BDT|2|100|Taka Bangladesh
+BHD|3|1|Dinar Bahrain
+BIF|0|1000|Franc Burundi
+BMD|2|1|Đô la Bermuda
+BND|2|1|Đô la Brunei
+BOB|2|1|Boliviano Bolivia
+BRL|2|1|Real Brazil
+BSD|2|1|Đô la Bahamas
+BTN|2|100|Ngultrum Bhutan
+BWP|2|1|Pula Botswana
+BYN|2|1|Rúp Belarus
+BZD|2|1|Đô la Belize
+CDF|2|1000|Franc Congo
+CLP|0|100|Peso Chile
+COP|2|1000|Peso Colombia
+CRC|2|100|Colón Costa Rica
+CUP|2|1|Peso Cuba
+CVE|2|100|Escudo Cabo Verde
+CZK|2|1|Koruna Séc
+DJF|0|100|Franc Djibouti
+DKK|2|1|Krone Đan Mạch
+DOP|2|100|Peso Dominica
+DZD|2|100|Dinar Algeria
+EGP|2|100|Bảng Ai Cập
+ETB|2|100|Birr Ethiopia
+FJD|2|1|Đô la Fiji
+GEL|2|1|Lari Gruzia
+GHS|2|1|Cedi Ghana
+GMD|2|100|Dalasi Gambia
+GNF|0|1000|Franc Guinea
+GTQ|2|1|Quetzal Guatemala
+GYD|2|100|Đô la Guyana
+HNL|2|100|Lempira Honduras
+HTG|2|100|Gourde Haiti
+HUF|2|100|Forint Hungary
+ILS|2|1|Shekel Israel
+IQD|0|1000|Dinar Iraq
+ISK|0|100|Króna Iceland
+JMD|2|100|Đô la Jamaica
+JOD|3|1|Dinar Jordan
+KES|2|100|Shilling Kenya
+KGS|2|100|Som Kyrgyzstan
+KMF|0|100|Franc Comoros
+KWD|3|1|Dinar Kuwait
+KYD|2|1|Đô la Cayman
+KZT|2|100|Tenge Kazakhstan
+LKR|2|100|Rupee Sri Lanka
+LRD|2|100|Đô la Liberia
+LSL|2|1|Loti Lesotho
+LYD|3|1|Dinar Libya
+MAD|2|1|Dirham Morocco
+MDL|2|1|Leu Moldova
+MGA|0|1000|Ariary Madagascar
+MKD|2|100|Denar Bắc Macedonia
+MNT|0|1000|Tugrik Mông Cổ
+MOP|2|1|Pataca Ma Cao
+MUR|2|100|Rupee Mauritius
+MVR|2|1|Rufiyaa Maldives
+MWK|2|100|Kwacha Malawi
+MXN|2|1|Peso Mexico
+MZN|2|100|Metical Mozambique
+NAD|2|1|Đô la Namibia
+NGN|2|100|Naira Nigeria
+NIO|2|100|Córdoba Nicaragua
+NOK|2|1|Krone Na Uy
+NPR|2|100|Rupee Nepal
+OMR|3|1|Rial Oman
+PAB|2|1|Balboa Panama
+PEN|2|1|Sol Peru
+PGK|2|1|Kina Papua New Guinea
+PKR|2|100|Rupee Pakistan
+PLN|2|1|Złoty Ba Lan
+PYG|0|1000|Guaraní Paraguay
+QAR|2|1|Riyal Qatar
+RON|2|1|Leu Romania
+RSD|2|100|Dinar Serbia
+RUB|2|100|Rúp Nga
+RWF|0|100|Franc Rwanda
+SAR|2|1|Riyal Ả Rập Xê Út
+SBD|2|1|Đô la Solomon
+SCR|2|1|Rupee Seychelles
+SEK|2|1|Krona Thuỵ Điển
+SRD|2|100|Đô la Suriname
+SZL|2|1|Lilangeni Eswatini
+TJS|2|1|Somoni Tajikistan
+TMT|2|1|Manat Turkmenistan
+TND|3|1|Dinar Tunisia
+TOP|2|1|Paʻanga Tonga
+TRY|2|100|Lira Thổ Nhĩ Kỳ
+TTD|2|1|Đô la Trinidad và Tobago
+TZS|2|1000|Shilling Tanzania
+UAH|2|100|Hryvnia Ukraine
+UGX|0|1000|Shilling Uganda
+UYU|2|100|Peso Uruguay
+UZS|0|1000|Som Uzbekistan
+VUV|0|100|Vatu Vanuatu
+WST|2|1|Tala Samoa
+XAF|0|100|Franc CFA Trung Phi
+XCD|2|1|Đô la Đông Caribe
+XOF|0|100|Franc CFA Tây Phi
+XPF|0|100|Franc Thái Bình Dương
+ZAR|2|1|Rand Nam Phi
+ZMW|2|1|Kwacha Zambia
+"#
+
+/// `scale` là số đơn vị nhỏ nhất trong một đơn vị lớn, `lot` là số đơn vị lớn mà giá tính cho.
+pub struct Unit { pub scale: i64, pub lot: i64 }
+
+pub fn unit_of(unit: str) -> Unit fails { Bad } {
+    match unit {
+        "VND" => return Unit { scale: 1, lot: 1 },
+        "SJC" | "NHAN" => return Unit { scale: 1000, lot: 1 },
+        _ => (),
+    }
+    if unit.len() != 3 { fail Bad { msg: "Loại tiền không hợp lệ" } }
+    let parts: Vec<str> = CURRENCIES.split("\n$unit|")
+    if parts.len() != 2 { fail Bad { msg: "Loại tiền không hợp lệ" } }
+    let cells: Vec<str> = parts[1].split("|")
+    Unit {
+        scale: match cells[0] { "0" => 1, "2" => 100, _ => 1000 },
+        lot: number(cells[1])?,
+    }
+}

@@ -1,0 +1,333 @@
+/// Lược đồ SQLite và bộ nhóm mặc định.
+namespace ledger
+
+/// Đã chạy trên sổ thật thì không sửa nữa (Blood kiểm tra mã băm); muốn đổi hãy thêm bản mới.
+const SCHEMA_V1: str = r#"
+CREATE TABLE IF NOT EXISTS wallets(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, icon TEXT NOT NULL, color TEXT NOT NULL,
+  kind TEXT NOT NULL, opening INTEGER NOT NULL DEFAULT 0, include_total INTEGER NOT NULL DEFAULT 1,
+  archived INTEGER NOT NULL DEFAULT 0, goal_amount INTEGER NOT NULL DEFAULT 0, goal_date TEXT NOT NULL DEFAULT '',
+  credit_limit INTEGER NOT NULL DEFAULT 0, due_day INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS categories(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, icon TEXT NOT NULL, color TEXT NOT NULL,
+  kind TEXT NOT NULL, flow INTEGER NOT NULL, parent_id INTEGER NOT NULL DEFAULT 0, special TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS transactions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, wallet_id INTEGER NOT NULL, category_id INTEGER NOT NULL,
+  amount INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '', date TEXT NOT NULL, person TEXT NOT NULL DEFAULT '',
+  event_id INTEGER NOT NULL DEFAULT 0, exclude INTEGER NOT NULL DEFAULT 0,
+  ref_id INTEGER NOT NULL DEFAULT 0, group_id INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS tx_date ON transactions(date);
+CREATE INDEX IF NOT EXISTS tx_wallet ON transactions(wallet_id);
+CREATE INDEX IF NOT EXISTS tx_ref ON transactions(ref_id);
+CREATE TABLE IF NOT EXISTS budgets(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, category_id INTEGER NOT NULL DEFAULT 0, wallet_id INTEGER NOT NULL DEFAULT 0,
+  amount INTEGER NOT NULL, period TEXT NOT NULL, start_date TEXT NOT NULL, end_date TEXT NOT NULL,
+  repeats INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, icon TEXT NOT NULL, color TEXT NOT NULL,
+  end_date TEXT NOT NULL DEFAULT '', finished INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS schedules(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, wallet_id INTEGER NOT NULL, category_id INTEGER NOT NULL,
+  amount INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '', freq TEXT NOT NULL, every INTEGER NOT NULL,
+  start_date TEXT NOT NULL, until_date TEXT NOT NULL DEFAULT '', max_count INTEGER NOT NULL DEFAULT 0,
+  step INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, next_date TEXT NOT NULL DEFAULT '',
+  last_date TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"#
+
+/// Bản 2: ai ghi, ghi lúc nào, và bản cũ của mọi lần sửa hoặc xoá.
+const SCHEMA_V2: str = r#"
+-- `ctx` giữ người và thời điểm (mili giây) của lần ghi đang chạy, để trigger đọc được.
+CREATE TABLE ctx(id INTEGER PRIMARY KEY, actor TEXT NOT NULL, at INTEGER NOT NULL);
+INSERT INTO ctx(id, actor, at) VALUES(1, '', 0);
+CREATE TABLE history(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT NOT NULL, row_id INTEGER NOT NULL, op TEXT NOT NULL,
+  actor TEXT NOT NULL, at INTEGER NOT NULL, old TEXT NOT NULL);
+CREATE INDEX history_row ON history(tbl, row_id);
+ALTER TABLE transactions ADD COLUMN author TEXT NOT NULL DEFAULT '';
+ALTER TABLE wallets ADD COLUMN created INTEGER NOT NULL DEFAULT 0;
+UPDATE wallets SET created = id;
+CREATE TRIGGER wallets_edited AFTER UPDATE ON wallets WHEN OLD.name <> NEW.name OR OLD.icon <> NEW.icon OR OLD.color <> NEW.color OR OLD.kind <> NEW.kind OR OLD.opening <> NEW.opening OR OLD.include_total <> NEW.include_total OR OLD.archived <> NEW.archived OR OLD.goal_amount <> NEW.goal_amount OR OLD.goal_date <> NEW.goal_date OR OLD.credit_limit <> NEW.credit_limit OR OLD.due_day <> NEW.due_day BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'wallets', OLD.id, 'edit', actor, at, json_object('name', OLD.name, 'icon', OLD.icon, 'color', OLD.color, 'kind', OLD.kind, 'opening', OLD.opening, 'include_total', OLD.include_total, 'archived', OLD.archived, 'goal_amount', OLD.goal_amount, 'goal_date', OLD.goal_date, 'credit_limit', OLD.credit_limit, 'due_day', OLD.due_day) FROM ctx WHERE id = 1;
+END;
+CREATE TRIGGER wallets_deleted AFTER DELETE ON wallets BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'wallets', OLD.id, 'delete', actor, at, json_object('name', OLD.name, 'icon', OLD.icon, 'color', OLD.color, 'kind', OLD.kind, 'opening', OLD.opening, 'include_total', OLD.include_total, 'archived', OLD.archived, 'goal_amount', OLD.goal_amount, 'goal_date', OLD.goal_date, 'credit_limit', OLD.credit_limit, 'due_day', OLD.due_day) FROM ctx WHERE id = 1;
+END;
+ALTER TABLE categories ADD COLUMN created INTEGER NOT NULL DEFAULT 0;
+UPDATE categories SET created = id;
+CREATE TRIGGER categories_edited AFTER UPDATE ON categories WHEN OLD.name <> NEW.name OR OLD.icon <> NEW.icon OR OLD.color <> NEW.color OR OLD.kind <> NEW.kind OR OLD.flow <> NEW.flow OR OLD.parent_id <> NEW.parent_id OR OLD.special <> NEW.special BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'categories', OLD.id, 'edit', actor, at, json_object('name', OLD.name, 'icon', OLD.icon, 'color', OLD.color, 'kind', OLD.kind, 'flow', OLD.flow, 'parent_id', OLD.parent_id, 'special', OLD.special) FROM ctx WHERE id = 1;
+END;
+CREATE TRIGGER categories_deleted AFTER DELETE ON categories BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'categories', OLD.id, 'delete', actor, at, json_object('name', OLD.name, 'icon', OLD.icon, 'color', OLD.color, 'kind', OLD.kind, 'flow', OLD.flow, 'parent_id', OLD.parent_id, 'special', OLD.special) FROM ctx WHERE id = 1;
+END;
+ALTER TABLE budgets ADD COLUMN created INTEGER NOT NULL DEFAULT 0;
+UPDATE budgets SET created = id;
+CREATE TRIGGER budgets_edited AFTER UPDATE ON budgets WHEN OLD.category_id <> NEW.category_id OR OLD.wallet_id <> NEW.wallet_id OR OLD.amount <> NEW.amount OR OLD.period <> NEW.period OR OLD.start_date <> NEW.start_date OR OLD.end_date <> NEW.end_date OR OLD.repeats <> NEW.repeats BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'budgets', OLD.id, 'edit', actor, at, json_object('category_id', OLD.category_id, 'wallet_id', OLD.wallet_id, 'amount', OLD.amount, 'period', OLD.period, 'start_date', OLD.start_date, 'end_date', OLD.end_date, 'repeats', OLD.repeats) FROM ctx WHERE id = 1;
+END;
+CREATE TRIGGER budgets_deleted AFTER DELETE ON budgets BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'budgets', OLD.id, 'delete', actor, at, json_object('category_id', OLD.category_id, 'wallet_id', OLD.wallet_id, 'amount', OLD.amount, 'period', OLD.period, 'start_date', OLD.start_date, 'end_date', OLD.end_date, 'repeats', OLD.repeats) FROM ctx WHERE id = 1;
+END;
+ALTER TABLE events ADD COLUMN created INTEGER NOT NULL DEFAULT 0;
+UPDATE events SET created = id;
+CREATE TRIGGER events_edited AFTER UPDATE ON events WHEN OLD.name <> NEW.name OR OLD.icon <> NEW.icon OR OLD.color <> NEW.color OR OLD.end_date <> NEW.end_date OR OLD.finished <> NEW.finished BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'events', OLD.id, 'edit', actor, at, json_object('name', OLD.name, 'icon', OLD.icon, 'color', OLD.color, 'end_date', OLD.end_date, 'finished', OLD.finished) FROM ctx WHERE id = 1;
+END;
+CREATE TRIGGER events_deleted AFTER DELETE ON events BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'events', OLD.id, 'delete', actor, at, json_object('name', OLD.name, 'icon', OLD.icon, 'color', OLD.color, 'end_date', OLD.end_date, 'finished', OLD.finished) FROM ctx WHERE id = 1;
+END;
+ALTER TABLE schedules ADD COLUMN created INTEGER NOT NULL DEFAULT 0;
+UPDATE schedules SET created = id;
+CREATE TRIGGER schedules_edited AFTER UPDATE ON schedules WHEN OLD.kind <> NEW.kind OR OLD.wallet_id <> NEW.wallet_id OR OLD.category_id <> NEW.category_id OR OLD.amount <> NEW.amount OR OLD.note <> NEW.note OR OLD.freq <> NEW.freq OR OLD.every <> NEW.every OR OLD.start_date <> NEW.start_date OR OLD.until_date <> NEW.until_date OR OLD.max_count <> NEW.max_count OR OLD.step <> NEW.step OR OLD.done <> NEW.done OR OLD.next_date <> NEW.next_date OR OLD.last_date <> NEW.last_date BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'schedules', OLD.id, 'edit', actor, at, json_object('kind', OLD.kind, 'wallet_id', OLD.wallet_id, 'category_id', OLD.category_id, 'amount', OLD.amount, 'note', OLD.note, 'freq', OLD.freq, 'every', OLD.every, 'start_date', OLD.start_date, 'until_date', OLD.until_date, 'max_count', OLD.max_count, 'step', OLD.step, 'done', OLD.done, 'next_date', OLD.next_date, 'last_date', OLD.last_date) FROM ctx WHERE id = 1;
+END;
+CREATE TRIGGER schedules_deleted AFTER DELETE ON schedules BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'schedules', OLD.id, 'delete', actor, at, json_object('kind', OLD.kind, 'wallet_id', OLD.wallet_id, 'category_id', OLD.category_id, 'amount', OLD.amount, 'note', OLD.note, 'freq', OLD.freq, 'every', OLD.every, 'start_date', OLD.start_date, 'until_date', OLD.until_date, 'max_count', OLD.max_count, 'step', OLD.step, 'done', OLD.done, 'next_date', OLD.next_date, 'last_date', OLD.last_date) FROM ctx WHERE id = 1;
+END;
+ALTER TABLE transactions ADD COLUMN created INTEGER NOT NULL DEFAULT 0;
+UPDATE transactions SET created = id;
+CREATE TRIGGER transactions_edited AFTER UPDATE ON transactions WHEN OLD.wallet_id <> NEW.wallet_id OR OLD.category_id <> NEW.category_id OR OLD.amount <> NEW.amount OR OLD.note <> NEW.note OR OLD.date <> NEW.date OR OLD.person <> NEW.person OR OLD.event_id <> NEW.event_id OR OLD.exclude <> NEW.exclude OR OLD.ref_id <> NEW.ref_id BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'transactions', OLD.id, 'edit', actor, at, json_object('wallet_id', OLD.wallet_id, 'category_id', OLD.category_id, 'amount', OLD.amount, 'note', OLD.note, 'date', OLD.date, 'person', OLD.person, 'event_id', OLD.event_id, 'exclude', OLD.exclude, 'ref_id', OLD.ref_id, 'group_id', OLD.group_id) FROM ctx WHERE id = 1;
+END;
+CREATE TRIGGER transactions_deleted AFTER DELETE ON transactions BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'transactions', OLD.id, 'delete', actor, at, json_object('wallet_id', OLD.wallet_id, 'category_id', OLD.category_id, 'amount', OLD.amount, 'note', OLD.note, 'date', OLD.date, 'person', OLD.person, 'event_id', OLD.event_id, 'exclude', OLD.exclude, 'ref_id', OLD.ref_id, 'group_id', OLD.group_id) FROM ctx WHERE id = 1;
+END;
+"#
+
+/// Bản 3: đơn vị tiền của ví, giá theo ngày, giá trị bằng đồng của từng giao dịch, sổ tiết kiệm.
+const SCHEMA_V3: str = r#"
+ALTER TABLE wallets ADD COLUMN unit TEXT NOT NULL DEFAULT 'VND';
+ALTER TABLE wallets ADD COLUMN opening_cost INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE transactions ADD COLUMN vnd INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE transactions ADD COLUMN deposit_id INTEGER NOT NULL DEFAULT 0;
+UPDATE transactions SET vnd = amount;
+CREATE INDEX tx_deposit ON transactions(deposit_id);
+CREATE TABLE rates(
+  unit TEXT NOT NULL, date TEXT NOT NULL, price INTEGER NOT NULL, source TEXT NOT NULL,
+  PRIMARY KEY(unit, date));
+CREATE TABLE deposits(
+  id INTEGER PRIMARY KEY, wallet_id INTEGER NOT NULL, name TEXT NOT NULL, principal INTEGER NOT NULL,
+  rate INTEGER NOT NULL, early_rate INTEGER NOT NULL, start_date TEXT NOT NULL, term INTEGER NOT NULL,
+  term_unit TEXT NOT NULL, end_date TEXT NOT NULL, payout TEXT NOT NULL, on_end TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '', closed_date TEXT NOT NULL DEFAULT '', next_date TEXT NOT NULL,
+  step INTEGER NOT NULL DEFAULT 0, paid INTEGER NOT NULL DEFAULT 0, review INTEGER NOT NULL DEFAULT 0,
+  parent_id INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT 0);
+UPDATE categories SET special = 'interest' WHERE id = (SELECT min(id) FROM categories WHERE name = 'Tiền lãi' AND kind = 'income' AND special = '');
+INSERT INTO categories(name, icon, color, kind, flow, special, created) SELECT 'Tiền lãi', 'percent', '#1f9d6b', 'income', 1, 'interest', max(created) FROM categories HAVING count(*) > 0 AND sum(special = 'interest') = 0;
+DROP TRIGGER wallets_edited;
+DROP TRIGGER wallets_deleted;
+CREATE TRIGGER wallets_edited AFTER UPDATE ON wallets WHEN OLD.name <> NEW.name OR OLD.icon <> NEW.icon OR OLD.color <> NEW.color OR OLD.kind <> NEW.kind OR OLD.unit <> NEW.unit OR OLD.opening <> NEW.opening OR OLD.opening_cost <> NEW.opening_cost OR OLD.include_total <> NEW.include_total OR OLD.archived <> NEW.archived OR OLD.goal_amount <> NEW.goal_amount OR OLD.goal_date <> NEW.goal_date OR OLD.credit_limit <> NEW.credit_limit OR OLD.due_day <> NEW.due_day BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'wallets', OLD.id, 'edit', actor, at, json_object('name', OLD.name, 'icon', OLD.icon, 'color', OLD.color, 'kind', OLD.kind, 'unit', OLD.unit, 'opening', OLD.opening, 'opening_cost', OLD.opening_cost, 'include_total', OLD.include_total, 'archived', OLD.archived, 'goal_amount', OLD.goal_amount, 'goal_date', OLD.goal_date, 'credit_limit', OLD.credit_limit, 'due_day', OLD.due_day) FROM ctx WHERE id = 1;
+END;
+CREATE TRIGGER wallets_deleted AFTER DELETE ON wallets BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'wallets', OLD.id, 'delete', actor, at, json_object('name', OLD.name, 'icon', OLD.icon, 'color', OLD.color, 'kind', OLD.kind, 'unit', OLD.unit, 'opening', OLD.opening, 'opening_cost', OLD.opening_cost, 'include_total', OLD.include_total, 'archived', OLD.archived, 'goal_amount', OLD.goal_amount, 'goal_date', OLD.goal_date, 'credit_limit', OLD.credit_limit, 'due_day', OLD.due_day) FROM ctx WHERE id = 1;
+END;
+CREATE TRIGGER deposits_edited AFTER UPDATE ON deposits WHEN OLD.wallet_id <> NEW.wallet_id OR OLD.name <> NEW.name OR OLD.principal <> NEW.principal OR OLD.rate <> NEW.rate OR OLD.early_rate <> NEW.early_rate OR OLD.start_date <> NEW.start_date OR OLD.term <> NEW.term OR OLD.term_unit <> NEW.term_unit OR OLD.end_date <> NEW.end_date OR OLD.payout <> NEW.payout OR OLD.on_end <> NEW.on_end OR OLD.note <> NEW.note OR OLD.closed_date <> NEW.closed_date OR OLD.paid <> NEW.paid OR OLD.parent_id <> NEW.parent_id BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'deposits', OLD.id, 'edit', actor, at, json_object('wallet_id', OLD.wallet_id, 'name', OLD.name, 'principal', OLD.principal, 'rate', OLD.rate, 'early_rate', OLD.early_rate, 'start_date', OLD.start_date, 'term', OLD.term, 'term_unit', OLD.term_unit, 'end_date', OLD.end_date, 'payout', OLD.payout, 'on_end', OLD.on_end, 'note', OLD.note, 'closed_date', OLD.closed_date, 'paid', OLD.paid, 'parent_id', OLD.parent_id) FROM ctx WHERE id = 1;
+END;
+CREATE TRIGGER deposits_deleted AFTER DELETE ON deposits BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'deposits', OLD.id, 'delete', actor, at, json_object('wallet_id', OLD.wallet_id, 'name', OLD.name, 'principal', OLD.principal, 'rate', OLD.rate, 'early_rate', OLD.early_rate, 'start_date', OLD.start_date, 'term', OLD.term, 'term_unit', OLD.term_unit, 'end_date', OLD.end_date, 'payout', OLD.payout, 'on_end', OLD.on_end, 'note', OLD.note, 'closed_date', OLD.closed_date, 'paid', OLD.paid, 'parent_id', OLD.parent_id) FROM ctx WHERE id = 1;
+END;
+"#
+
+/// Bản 4: số điện thoại và hẹn trả nợ, dự toán năm, ghi khi mất mạng rồi gộp lại, thông báo.
+const SCHEMA_V4: str = r#"
+-- `rev` tăng một mỗi lần ghi. `seed` và `n` sinh mã giống nhau ở điện thoại và máy chủ. `late` là đang gộp
+-- một thao tác ghi lúc mất mạng; `base` là `rev` mà điện thoại đã thấy khi ghi thao tác đó.
+ALTER TABLE ctx ADD COLUMN rev INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE ctx ADD COLUMN seed INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE ctx ADD COLUMN n INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE ctx ADD COLUMN late INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE ctx ADD COLUMN base INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE ctx ADD COLUMN device TEXT NOT NULL DEFAULT '';
+ALTER TABLE history ADD COLUMN rev INTEGER NOT NULL DEFAULT 0;
+CREATE TRIGGER history_rev AFTER INSERT ON history BEGIN
+  UPDATE history SET rev = (SELECT rev FROM ctx WHERE id = 1) WHERE id = NEW.id;
+END;
+ALTER TABLE transactions ADD COLUMN phone TEXT NOT NULL DEFAULT '';
+ALTER TABLE transactions ADD COLUMN due TEXT NOT NULL DEFAULT '';
+ALTER TABLE transactions ADD COLUMN remind INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE transactions ADD COLUMN rev INTEGER NOT NULL DEFAULT 0;
+CREATE TRIGGER transactions_rev AFTER INSERT ON transactions BEGIN
+  UPDATE transactions SET rev = (SELECT rev FROM ctx WHERE id = 1) WHERE id = NEW.id;
+END;
+DROP TRIGGER transactions_edited;
+DROP TRIGGER transactions_deleted;
+CREATE TRIGGER transactions_edited AFTER UPDATE ON transactions WHEN OLD.wallet_id <> NEW.wallet_id OR OLD.category_id <> NEW.category_id OR OLD.amount <> NEW.amount OR OLD.note <> NEW.note OR OLD.date <> NEW.date OR OLD.person <> NEW.person OR OLD.phone <> NEW.phone OR OLD.due <> NEW.due OR OLD.remind <> NEW.remind OR OLD.event_id <> NEW.event_id OR OLD.exclude <> NEW.exclude OR OLD.ref_id <> NEW.ref_id BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'transactions', OLD.id, 'edit', actor, at, json_object('wallet_id', OLD.wallet_id, 'category_id', OLD.category_id, 'amount', OLD.amount, 'note', OLD.note, 'date', OLD.date, 'person', OLD.person, 'phone', OLD.phone, 'due', OLD.due, 'remind', OLD.remind, 'event_id', OLD.event_id, 'exclude', OLD.exclude, 'ref_id', OLD.ref_id, 'group_id', OLD.group_id, 'vnd', OLD.vnd, 'deposit_id', OLD.deposit_id, 'author', OLD.author, 'created', OLD.created) FROM ctx WHERE id = 1;
+END;
+CREATE TRIGGER transactions_deleted AFTER DELETE ON transactions BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'transactions', OLD.id, 'delete', actor, at, json_object('wallet_id', OLD.wallet_id, 'category_id', OLD.category_id, 'amount', OLD.amount, 'note', OLD.note, 'date', OLD.date, 'person', OLD.person, 'phone', OLD.phone, 'due', OLD.due, 'remind', OLD.remind, 'event_id', OLD.event_id, 'exclude', OLD.exclude, 'ref_id', OLD.ref_id, 'group_id', OLD.group_id, 'vnd', OLD.vnd, 'deposit_id', OLD.deposit_id, 'author', OLD.author, 'created', OLD.created) FROM ctx WHERE id = 1;
+END;
+DROP TRIGGER schedules_edited;
+DROP TRIGGER schedules_deleted;
+CREATE TRIGGER schedules_edited AFTER UPDATE ON schedules WHEN OLD.kind <> NEW.kind OR OLD.wallet_id <> NEW.wallet_id OR OLD.category_id <> NEW.category_id OR OLD.amount <> NEW.amount OR OLD.note <> NEW.note OR OLD.freq <> NEW.freq OR OLD.every <> NEW.every OR OLD.start_date <> NEW.start_date OR OLD.until_date <> NEW.until_date OR OLD.max_count <> NEW.max_count BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'schedules', OLD.id, 'edit', actor, at, json_object('kind', OLD.kind, 'wallet_id', OLD.wallet_id, 'category_id', OLD.category_id, 'amount', OLD.amount, 'note', OLD.note, 'freq', OLD.freq, 'every', OLD.every, 'start_date', OLD.start_date, 'until_date', OLD.until_date, 'max_count', OLD.max_count, 'step', OLD.step, 'done', OLD.done, 'next_date', OLD.next_date, 'last_date', OLD.last_date) FROM ctx WHERE id = 1;
+END;
+CREATE TRIGGER schedules_deleted AFTER DELETE ON schedules BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'schedules', OLD.id, 'delete', actor, at, json_object('kind', OLD.kind, 'wallet_id', OLD.wallet_id, 'category_id', OLD.category_id, 'amount', OLD.amount, 'note', OLD.note, 'freq', OLD.freq, 'every', OLD.every, 'start_date', OLD.start_date, 'until_date', OLD.until_date, 'max_count', OLD.max_count, 'step', OLD.step, 'done', OLD.done, 'next_date', OLD.next_date, 'last_date', OLD.last_date) FROM ctx WHERE id = 1;
+END;
+CREATE TABLE plans(
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, start TEXT NOT NULL, opening INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE plan_lines(
+  id INTEGER PRIMARY KEY, plan_id INTEGER NOT NULL, name TEXT NOT NULL, flow INTEGER NOT NULL, amount INTEGER NOT NULL,
+  every TEXT NOT NULL, from_month TEXT NOT NULL, to_month TEXT NOT NULL DEFAULT '', cells TEXT NOT NULL DEFAULT '[]',
+  created INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX plan_lines_plan ON plan_lines(plan_id);
+CREATE TRIGGER plans_edited AFTER UPDATE ON plans WHEN OLD.name <> NEW.name OR OLD.start <> NEW.start OR OLD.opening <> NEW.opening BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'plans', OLD.id, 'edit', actor, at, json_object('name', OLD.name, 'start', OLD.start, 'opening', OLD.opening) FROM ctx WHERE id = 1;
+END;
+CREATE TRIGGER plans_deleted AFTER DELETE ON plans BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'plans', OLD.id, 'delete', actor, at, json_object('name', OLD.name, 'start', OLD.start, 'opening', OLD.opening) FROM ctx WHERE id = 1;
+END;
+CREATE TRIGGER plan_lines_edited AFTER UPDATE ON plan_lines WHEN OLD.plan_id <> NEW.plan_id OR OLD.name <> NEW.name OR OLD.flow <> NEW.flow OR OLD.amount <> NEW.amount OR OLD.every <> NEW.every OR OLD.from_month <> NEW.from_month OR OLD.to_month <> NEW.to_month OR OLD.cells <> NEW.cells BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'plan_lines', OLD.id, 'edit', actor, at, json_object('plan_id', OLD.plan_id, 'name', OLD.name, 'flow', OLD.flow, 'amount', OLD.amount, 'every', OLD.every, 'from_month', OLD.from_month, 'to_month', OLD.to_month, 'cells', OLD.cells) FROM ctx WHERE id = 1;
+END;
+CREATE TRIGGER plan_lines_deleted AFTER DELETE ON plan_lines BEGIN
+  INSERT INTO history(tbl, row_id, op, actor, at, old) SELECT 'plan_lines', OLD.id, 'delete', actor, at, json_object('plan_id', OLD.plan_id, 'name', OLD.name, 'flow', OLD.flow, 'amount', OLD.amount, 'every', OLD.every, 'from_month', OLD.from_month, 'to_month', OLD.to_month, 'cells', OLD.cells) FROM ctx WHERE id = 1;
+END;
+-- Thao tác từ điện thoại đã gộp xong; gửi lại lần nữa thì chỉ trả lời, không ghi thêm.
+CREATE TABLE ops(
+  id INTEGER PRIMARY KEY, device TEXT NOT NULL, who TEXT NOT NULL, at INTEGER NOT NULL, rev INTEGER NOT NULL, error TEXT NOT NULL DEFAULT '');
+CREATE INDEX ops_rev ON ops(rev);
+-- Việc cần người dùng xem lại sau khi gộp. `seen` là những ai đã đọc.
+CREATE TABLE notices(
+  id INTEGER PRIMARY KEY, at INTEGER NOT NULL, who TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL,
+  path TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', seen TEXT NOT NULL DEFAULT ',');
+-- Nhóm đã gộp sang nhóm khác, để thao tác ghi lúc mất mạng vẫn tìm được chỗ.
+CREATE TABLE merged(id INTEGER PRIMARY KEY, into_id INTEGER NOT NULL);
+CREATE TABLE pushes(
+  id INTEGER PRIMARY KEY, who TEXT NOT NULL, endpoint TEXT NOT NULL UNIQUE, p256dh TEXT NOT NULL, auth TEXT NOT NULL,
+  test INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE pushed(key TEXT NOT NULL, push_id INTEGER NOT NULL, PRIMARY KEY(key, push_id));
+"#
+
+/// Đổi các khoá lưu trong sổ từ tiếng Việt sang tiếng Anh. Không đụng tới số tiền hay giao dịch nào.
+const SCHEMA_V5: str = r#"
+UPDATE settings SET key = 'default_wallet:' || substr(key, 4) WHERE key LIKE 'vi:%';
+UPDATE rates SET source = 'manual' WHERE source = 'tay';
+UPDATE pushed SET key = CASE substr(key, 1, instr(key, '/'))
+  WHEN 'no/' THEN 'debt/' WHEN 'hoa-don/' THEN 'bill/' WHEN 'tiet-kiem/' THEN 'deposit/' WHEN 'the/' THEN 'card/' WHEN 'ngan-sach/' THEN 'budget/'
+  ELSE substr(key, 1, instr(key, '/')) END || substr(key, instr(key, '/') + 1);
+UPDATE pushed SET key = substr(key, 1, length(key) - 5) || 'before' WHERE key LIKE '%/truoc';
+UPDATE pushed SET key = substr(key, 1, length(key) - 4) || 'due' WHERE key LIKE '%/dung';
+UPDATE pushed SET key = substr(key, 1, length(key) - 3) || 'near' WHERE key LIKE '%/gan';
+UPDATE pushed SET key = substr(key, 1, length(key) - 3) || 'full' WHERE key LIKE '%/het';
+"#
+
+const LATEST: i64 = 5
+
+/// Một dòng: `name|icon|color|kind|flow|special`, dòng thụt vào là nhóm con của dòng trên.
+const DEFAULT_CATEGORIES: str = r#"Ăn uống|utensils|#e8743b|expense|-1|
+ Nhà hàng|chef-hat|#e8743b|expense|-1|
+ Cà phê|coffee|#8d5a3b|expense|-1|
+ Đi chợ, siêu thị|shopping-basket|#e8743b|expense|-1|
+Di chuyển|bus|#3f8fd6|expense|-1|
+ Xăng xe|fuel|#3f8fd6|expense|-1|
+ Taxi, xe công nghệ|car|#3f8fd6|expense|-1|
+ Bảo dưỡng xe|wrench|#3f8fd6|expense|-1|
+Hoá đơn, tiện ích|receipt|#2a9d8f|expense|-1|
+ Tiền nhà|house|#2a9d8f|expense|-1|
+ Điện|zap|#e0a100|expense|-1|
+ Nước|droplet|#2f9fd0|expense|-1|
+ Internet|wifi|#2a9d8f|expense|-1|
+ Điện thoại|smartphone|#2a9d8f|expense|-1|
+Mua sắm|shopping-bag|#d6478c|expense|-1|
+ Quần áo|shirt|#d6478c|expense|-1|
+ Đồ gia dụng|sofa|#d6478c|expense|-1|
+Sức khoẻ|heart-pulse|#e04848|expense|-1|
+ Thể thao|dumbbell|#e04848|expense|-1|
+ Khám, thuốc|pill|#e04848|expense|-1|
+Giải trí|gamepad-2|#7a5bd0|expense|-1|
+ Phim, nhạc|clapperboard|#7a5bd0|expense|-1|
+Gia đình|baby|#ef8354|expense|-1|
+ Thú cưng|paw-print|#ef8354|expense|-1|
+Giáo dục|graduation-cap|#4666c9|expense|-1|
+Du lịch|plane|#1f9bb5|expense|-1|
+Quà tặng, hiếu hỉ|gift|#cf4b6b|expense|-1|
+Bảo hiểm|shield|#5c7a99|expense|-1|
+Phí, lệ phí|landmark|#6d7785|expense|-1|fee
+Chi khác|package|#6d7785|expense|-1|other_out
+Lương|banknote|#2db84d|income|1|
+Thưởng|trophy|#d99a00|income|1|
+Tiền lãi|percent|#1f9d6b|income|1|interest
+Được tặng|gift|#cf4b6b|income|1|
+Bán đồ|tag|#4666c9|income|1|
+Thu khác|circle-plus|#2db84d|income|1|other_in
+Đi vay|hand-coins|#c0504d|debt|1|debt
+Cho vay|handshake|#d0783c|debt|-1|loan
+Trả nợ|undo-2|#c0504d|debt|-1|repay
+Thu nợ|redo-2|#d0783c|debt|1|collect
+Chuyển tiền đi|arrow-up-right|#5c7a99|expense|-1|transfer_out
+Nhận chuyển tiền|arrow-down-left|#5c7a99|income|1|transfer_in"#
+
+const ID_MASK: u64 = 4503599627370495
+const ID_BIT: u64 = 1099511627776
+
+/// Mã trong 2^40..2^52, nên JavaScript giữ đúng từng chữ số và không đụng các mã 1, 2, 3 của bản đầu.
+priv fn to_id(x: u64) -> i64 { ((x & ID_MASK) | ID_BIT).to_i64() }
+
+@derive(sql.Row)
+priv struct Seed { seed: i64, n: i64 }
+
+/// Mã cho dòng mới. Thao tác từ điện thoại mang theo hạt giống, nên ghi trên máy hay gộp ở máy chủ đều ra
+/// cùng một mã; không có hạt giống thì lấy ngẫu nhiên.
+pub fn new_id() -> i64 needs { sql.Db } fails { sql.Error } {
+    let c: Seed = sql"SELECT seed, n FROM ctx WHERE id = 1".query_one<Seed>()?
+    if c.seed == 0 { return sql"SELECT (random() & 4503599627370495) | 1099511627776".scalar<i64>()? }
+    let _ = sql"UPDATE ctx SET n = n + 1 WHERE id = 1".exec()?
+    fixed_id("${c.seed}/${c.n}")
+}
+
+/// Mã cố định theo nội dung `key`, cho những gì app tự ghi: hai máy tự ghi cùng một khoản sẽ ra cùng một mã.
+/// Các tiền tố `lich/`, `lai/`, `tai-tuc/`, `ngan-sach/` đã băm vào mã của những khoản có sẵn trong sổ. Đổi chúng là app
+/// không nhận ra khoản đã ghi và có thể ghi lần hai, nên phải giữ nguyên.
+pub fn fixed_id(key: str) -> i64 { to_id(std.hash.wyhash(std.bytes.of_str(key), 0u64)) }
+
+/// Ghi lại ai đang thay đổi sổ; gọi đầu mỗi transaction.
+pub fn stamp(actor: str, at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE ctx SET actor = $actor, at = $at, rev = rev + 1, seed = 0, n = 0, late = 0, base = 0, device = '' WHERE id = 1".exec()?
+}
+
+/// Đang gộp một thao tác ghi lúc mất mạng: ưu tiên giữ dữ liệu, chỗ nào lạ thì báo thay vì từ chối.
+pub fn is_late() -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT late FROM ctx WHERE id = 1".scalar<i64>()? == 1
+}
+
+/// Sổ đã có dữ liệu nhưng lược đồ còn cũ, tức là cần chụp lại trước khi nâng cấp.
+pub fn needs_upgrade() -> bool needs { sql.Db } fails { sql.Error } {
+    let used: i64 = sql"SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'transactions'".scalar<i64>()?
+    if used == 0 { return false }
+    let tracked: i64 = sql"SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'".scalar<i64>()?
+    if tracked == 0 { return true }
+    sql"SELECT coalesce(max(version), 0) FROM schema_migrations".scalar<i64>()? < LATEST
+}
+
+pub fn init_db() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.migrate([
+        sql.Migration { version: 1, name: "initial", up: SCHEMA_V1 },
+        sql.Migration { version: 2, name: "authors and history", up: SCHEMA_V2 },
+        sql.Migration { version: 3, name: "assets", up: SCHEMA_V3 },
+        sql.Migration { version: 4, name: "debts, plans, offline", up: SCHEMA_V4 },
+        sql.Migration { version: 5, name: "english keys", up: SCHEMA_V5 },
+    ])?
+    let n: i64 = sql"SELECT count(*) FROM categories".scalar<i64>()?
+    if n > 0 { return }
+    sql.tx_write(|mut tx: sql.Tx| { provide { sql.InTx(tx.id()) } { seed_categories()? } })?
+}
+
+priv fn seed_categories() needs { sql.Db } fails { sql.Error } {
+    let parent: i64 = 0
+    let order: i64 = 0
+    for line in DEFAULT_CATEGORIES.lines() {
+        order += 1
+        let child: bool = line.starts_with(" ")
+        let cells: Vec<str> = line.trim().split("|")
+        let flow: i64 = if cells[4] == "1" { 1 } else { -1 }
+        let owner: i64 = if child { parent } else { 0 }
+        let id: i64 = new_id()?
+        let _ = sql"INSERT INTO categories(id, name, icon, color, kind, flow, parent_id, special, created) VALUES($id, ${cells[0]}, ${cells[1]}, ${cells[2]}, ${cells[3]}, $flow, $owner, ${cells[5]}, $order)".exec()?
+        if !child { parent = id }
+    }
+}

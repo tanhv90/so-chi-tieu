@@ -1,0 +1,367 @@
+/// Sổ giao dịch: ví, giao dịch, chuyển tiền, vay nợ.
+namespace ledger
+
+/// 10 nghìn tỷ. Giữ mọi phép cộng trong SQL cách xa giới hạn i64.
+const MAX_AMOUNT: i64 = 10_000_000_000_000
+
+@derive(std.Json, sql.Row)
+pub struct Wallet {
+    pub id: i64 = 0, pub name: str, pub icon: str, pub color: str, pub kind: str = "basic",
+    pub opening: i64 = 0, pub include_total: bool = true, pub archived: bool = false,
+    pub goal_amount: i64 = 0, pub goal_date: str = "", pub credit_limit: i64 = 0, pub due_day: i64 = 0,
+    pub balance: i64 = 0, pub unit: str = "VND", pub opening_cost: i64 = 0, pub locked: i64 = 0,
+    /// `value` là số dư quy ra đồng theo giá mới nhất; `cost`, `realized` xem [[holding]].
+    pub value: i64 = 0, pub cost: i64 = 0, pub realized: i64 = 0,
+}
+
+@derive(std.Json, sql.Row)
+pub struct Category {
+    pub id: i64 = 0, pub name: str, pub icon: str, pub color: str, pub kind: str,
+    pub flow: i64 = -1, pub parent_id: i64 = 0, pub special: str = "",
+}
+
+@derive(std.Json, sql.Row)
+pub struct Entry {
+    pub id: i64 = 0, pub wallet_id: i64, pub category_id: i64, pub amount: i64, pub note: str = "",
+    pub date: str, pub person: str = "", pub event_id: i64 = 0, pub exclude: bool = false,
+    pub ref_id: i64 = 0, pub group_id: i64 = 0, pub author: str = "", pub created: i64 = 0,
+    /// Giá trị bằng đồng tại ngày giao dịch.
+    pub vnd: i64 = 0, pub deposit_id: i64 = 0,
+    /// Số điện thoại của `person`; `due` là ngày hẹn trả nợ, `remind` là nhắc trước mấy ngày.
+    pub phone: str = "", pub due: str = "", pub remind: i64 = 0,
+}
+
+/// Một khoản vay (`debt`) hoặc cho vay (`loan`) và số đã trả.
+@derive(std.Json, sql.Row)
+pub struct Debt {
+    pub id: i64, pub special: str, pub person: str, pub note: str, pub date: str, pub wallet_id: i64,
+    pub amount: i64, pub paid: i64, pub phone: str, pub due: str, pub remind: i64,
+}
+
+@derive(std.Json)
+pub struct Transfer {
+    pub id: i64 = 0, pub from: i64, pub to: i64, pub amount: i64, pub received: i64 = 0, pub fee: i64 = 0, pub note: str = "", pub date: str,
+    pub exclude: bool = true,
+}
+
+@derive(std.Json)
+pub struct Adjust {
+    pub wallet_id: i64, pub balance: i64, pub today: str,
+    /// Phần chênh lệch người dùng thấy lúc bấm lưu; chỉ dùng khi gộp thao tác ghi lúc mất mạng.
+    pub diff: i64 = 0,
+}
+
+pub fn check_amount(n: i64) fails { Bad } {
+    if n <= 0 { fail Bad { msg: "Số tiền phải lớn hơn 0" } }
+    if n > MAX_AMOUNT { fail Bad { msg: "Số tiền quá lớn" } }
+}
+
+pub fn check_name(raw: str) -> str fails { Bad } {
+    let name: str = raw.trim()
+    if name.len() == 0 { fail Bad { msg: "Tên không được để trống" } }
+    if name.len() > 200 { fail Bad { msg: "Tên quá dài" } }
+    name
+}
+
+pub fn category(id: i64) -> Category needs { sql.Db } fails { sql.Error, Bad } {
+    sql"SELECT id, name, icon, color, kind, flow, parent_id, special FROM categories WHERE id = $id".query_opt<Category>()? ?? {
+        if is_late()? { return moved_category(id)? }
+        fail Bad { msg: "Chưa chọn nhóm" }
+    }
+}
+
+pub fn special_id(key: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id FROM categories WHERE special = $key".scalar<i64>()?
+}
+
+pub fn check_wallet(id: i64) needs { sql.Db } fails { sql.Error, Bad } {
+    let n: i64 = sql"SELECT count(*) FROM wallets WHERE id = $id".scalar<i64>()?
+    if n == 0 { fail Bad { msg: "Chưa chọn ví" } }
+}
+
+pub fn wallets(today: str) -> Vec<Wallet> needs { sql.Db } fails { sql.Error, Bad } {
+    let list: Vec<Wallet> = sql"SELECT w.id, w.name, w.icon, w.color, w.kind, w.opening, w.include_total, w.archived, w.goal_amount, w.goal_date, w.credit_limit, w.due_day, w.opening + coalesce((SELECT sum(t.amount * c.flow) FROM transactions t JOIN categories c ON c.id = t.category_id WHERE t.wallet_id = w.id AND t.date <= $today), 0) AS balance, w.unit, w.opening_cost, coalesce((SELECT sum(d.principal) FROM deposits d WHERE d.wallet_id = w.id AND d.closed_date = ''), 0) AS locked, 0 AS value, 0 AS cost, 0 AS realized FROM wallets w ORDER BY w.created, w.id".query_as<Wallet>()?
+    for i in 0..list.len() {
+        let w: Wallet = list[i].clone()
+        if w.unit == "VND" { list[i].value = w.balance; continue }
+        let h: Holding = holding(w, today)?
+        list[i].value = worth_at(w.balance, w.unit, price_on(w.unit, today)?)?
+        list[i].cost = h.cost
+        list[i].realized = h.realized
+    }
+    list
+}
+
+pub fn save_wallet(w: Wallet) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
+    let name: str = check_name(w.name)?
+    if w.kind != "basic" && w.kind != "goal" && w.kind != "credit" { fail Bad { msg: "Loại ví không hợp lệ" } }
+    let _ = unit_scale(w.unit)?
+    if w.opening > max_of(w.unit) || w.opening < 0 - max_of(w.unit) { fail Bad { msg: "Số dư quá lớn" } }
+    let cost: i64 = 0
+    if w.unit != "VND" {
+        if w.kind != "basic" { fail Bad { msg: "Ví ngoại tệ và vàng chỉ dùng loại ví cơ bản" } }
+        if w.opening < 0 { fail Bad { msg: "Số dư ban đầu không được âm" } }
+        if w.opening_cost < 0 || w.opening_cost > MAX_AMOUNT { fail Bad { msg: "Giá vốn không hợp lệ" } }
+        // Bỏ trống giá vốn thì coi như mua theo giá hiện tại.
+        cost = if w.opening == 0 { 0 } else if w.opening_cost > 0 { w.opening_cost } else { worth_at(w.opening, w.unit, price_on(w.unit, "9999")?)? }
+    }
+    if w.kind == "goal" { check_amount(w.goal_amount)? }
+    if w.kind == "credit" { check_amount(w.credit_limit)? }
+    if w.due_day < 0 || w.due_day > 31 { fail Bad { msg: "Ngày đến hạn không hợp lệ" } }
+    let goal_date: str = if w.goal_date.len() == 0 { "" } else { clean_date(w.goal_date)? }
+    if w.id == 0 {
+        return sql"INSERT INTO wallets(id, name, icon, color, kind, opening, include_total, goal_amount, goal_date, credit_limit, due_day, unit, opening_cost, created) VALUES(${new_id()?}, $name, ${w.icon}, ${w.color}, ${w.kind}, ${w.opening}, ${w.include_total}, ${w.goal_amount}, $goal_date, ${w.credit_limit}, ${w.due_day}, ${w.unit}, $cost, (SELECT at FROM ctx)) RETURNING id".scalar<i64>()?
+    }
+    if wallet_unit(w.id)? != w.unit {
+        let used: i64 = sql"SELECT (SELECT count(*) FROM transactions WHERE wallet_id = ${w.id}) + (SELECT count(*) FROM schedules WHERE wallet_id = ${w.id}) + (SELECT count(*) FROM deposits WHERE wallet_id = ${w.id})".scalar<i64>()?
+        if used > 0 { fail Bad { msg: "Ví đã có giao dịch nên không đổi được loại tiền" } }
+    }
+    let _ = sql"UPDATE wallets SET name = $name, icon = ${w.icon}, color = ${w.color}, kind = ${w.kind}, opening = ${w.opening}, include_total = ${w.include_total}, archived = ${w.archived}, goal_amount = ${w.goal_amount}, goal_date = $goal_date, credit_limit = ${w.credit_limit}, due_day = ${w.due_day}, unit = ${w.unit}, opening_cost = $cost WHERE id = ${w.id}".exec()?
+    w.id
+}
+
+/// Xoá ví cùng mọi thứ thuộc về nó. Đầu kia của các lần chuyển tiền được giữ lại.
+pub fn delete_wallet(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM transactions WHERE ref_id IN (SELECT id FROM transactions WHERE wallet_id = $id AND id > 0)".exec()?
+    let _ = sql"UPDATE transactions SET group_id = 0 WHERE group_id > 0 AND group_id IN (SELECT group_id FROM transactions WHERE wallet_id = $id)".exec()?
+    let _ = sql"DELETE FROM transactions WHERE wallet_id = $id".exec()?
+    let _ = sql"DELETE FROM schedules WHERE wallet_id = $id".exec()?
+    let _ = sql"DELETE FROM budgets WHERE wallet_id = $id".exec()?
+    let _ = sql"DELETE FROM deposits WHERE wallet_id = $id".exec()?
+    let _ = sql"DELETE FROM wallets WHERE id = $id".exec()?
+}
+
+pub fn categories() -> Vec<Category> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, icon, color, kind, flow, parent_id, special FROM categories ORDER BY created, id".query_as<Category>()?
+}
+
+pub fn save_category(c: Category) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
+    let name: str = check_name(c.name)?
+    if c.parent_id != 0 {
+        let p: Category = category(c.parent_id)?
+        if p.parent_id != 0 || p.id == c.id || p.kind != c.kind { fail Bad { msg: "Nhóm cha không hợp lệ" } }
+    }
+    if c.id == 0 {
+        if c.kind != "expense" && c.kind != "income" { fail Bad { msg: "Loại nhóm không hợp lệ" } }
+        let flow: i64 = if c.kind == "income" { 1 } else { -1 }
+        return sql"INSERT INTO categories(id, name, icon, color, kind, flow, parent_id, created) VALUES(${new_id()?}, $name, ${c.icon}, ${c.color}, ${c.kind}, $flow, ${c.parent_id}, (SELECT at FROM ctx)) RETURNING id".scalar<i64>()?
+    }
+    let old: Category = category(c.id)?
+    if old.special != "" { fail Bad { msg: "Đây là nhóm mặc định, không sửa được" } }
+    if old.kind != c.kind { fail Bad { msg: "Không đổi được loại nhóm" } }
+    if c.parent_id != 0 {
+        let kids: i64 = sql"SELECT count(*) FROM categories WHERE parent_id = ${c.id}".scalar<i64>()?
+        if kids > 0 { fail Bad { msg: "Nhóm đang có nhóm con nên không thể làm nhóm con" } }
+    }
+    let _ = sql"UPDATE categories SET name = $name, icon = ${c.icon}, color = ${c.color}, parent_id = ${c.parent_id} WHERE id = ${c.id}".exec()?
+    c.id
+}
+
+/// Xoá nhóm. Giao dịch cũ được gộp sang nhóm `into`; thiếu `into` mà nhóm đang được dùng thì từ chối.
+pub fn delete_category(id: i64, into: i64) needs { sql.Db } fails { sql.Error, Bad } {
+    let c: Category = category(id)?
+    if c.special != "" { fail Bad { msg: "Đây là nhóm mặc định, không xoá được" } }
+    let used: i64 = sql"SELECT (SELECT count(*) FROM transactions WHERE category_id = $id) + (SELECT count(*) FROM schedules WHERE category_id = $id)".scalar<i64>()?
+    if used > 0 {
+        if into == 0 || into == id { fail Bad { msg: "Nhóm đang có giao dịch, hãy chọn nhóm để gộp sang" } }
+        let to: Category = category(into)?
+        if to.kind != c.kind { fail Bad { msg: "Chỉ gộp được hai nhóm cùng loại" } }
+        let _ = sql"UPDATE transactions SET category_id = $into WHERE category_id = $id".exec()?
+        let _ = sql"UPDATE schedules SET category_id = $into WHERE category_id = $id".exec()?
+    }
+    if into != 0 && into != id {
+        let _ = sql"UPDATE merged SET into_id = $into WHERE into_id = $id".exec()?
+        let _ = sql"INSERT INTO merged(id, into_id) VALUES($id, $into)".exec()?
+    }
+    let _ = sql"UPDATE categories SET parent_id = 0 WHERE parent_id = $id".exec()?
+    let _ = sql"DELETE FROM budgets WHERE category_id = $id".exec()?
+    let _ = sql"DELETE FROM categories WHERE id = $id".exec()?
+}
+
+pub fn entry(id: i64) -> Entry needs { sql.Db } fails { sql.Error, Bad } {
+    sql"SELECT id, wallet_id, category_id, amount, note, date, person, event_id, exclude, ref_id, group_id, author, created, vnd, deposit_id, phone, due, remind FROM transactions WHERE id = $id".query_opt<Entry>()?
+        ?? fail Bad { msg: "Giao dịch không còn tồn tại" }
+}
+
+/// `wallet`: mã ví, 0 là các ví tính vào Tổng, -1 là mọi ví kể cả ví đã lưu trữ.
+pub fn entries(from: str, to: str, wallet: i64) -> Vec<Entry> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT t.id, t.wallet_id, t.category_id, t.amount, t.note, t.date, t.person, t.event_id, t.exclude, t.ref_id, t.group_id, t.author, t.created, t.vnd, t.deposit_id, t.phone, t.due, t.remind FROM transactions t JOIN wallets w ON w.id = t.wallet_id WHERE t.date >= $from AND t.date <= $to AND ($wallet = -1 OR t.wallet_id = $wallet OR ($wallet = 0 AND w.include_total = 1 AND w.archived = 0)) ORDER BY t.date DESC, t.created DESC, t.id DESC".query_as<Entry>()?
+}
+
+/// Vài giao dịch mới nhất tới ngày `to` của các ví tính vào Tổng, để Tổng quan khỏi đọc cả sổ. Tìm trong một
+/// tháng gần nhất trước, vì có ngày bắt đầu thì SQLite mới dùng chỉ mục theo ngày.
+pub fn latest_entries(to: str, limit: i64) -> Vec<Entry> needs { sql.Db } fails { sql.Error, Bad } {
+    let found: Vec<Entry> = entries(std.time.format_date(std.time.add_days(read_date(to)?, -31)), to, 0)?
+    if found.len().to_i64() < limit { found = entries("", to, 0)? }
+    let out: Vec<Entry> = []
+    for e in found { if out.len().to_i64() < limit { out.push(e.clone()) } }
+    out
+}
+
+/// Giao dịch thuộc về một mục, cùng thứ tự với [[entries]]. `of`: `tx` là giao dịch `id` cùng các lần trả nợ
+/// và cả bộ chuyển tiền của nó, `event` và `deposit` là của sự kiện hay sổ tiết kiệm đó, `debt` là mọi khoản vay trả.
+pub fn entries_of(of: str, id: i64) -> Vec<Entry> needs { sql.Db } fails { sql.Error, Bad } {
+    if of != "debt" && id <= 0 { return [] }
+    let group: i64 = if of == "tx" { sql"SELECT coalesce(max(group_id), 0) FROM transactions WHERE id = $id".scalar<i64>()? } else { 0 }
+    let pick: sql.Query = match of {
+        "tx" => if group == 0 { sql"(t.id = $id OR t.ref_id = $id)" } else { sql"(t.id = $id OR t.ref_id = $id OR t.group_id = $group)" },
+        "event" => sql"t.event_id = $id",
+        "deposit" => sql"t.deposit_id = $id",
+        "debt" => sql"t.category_id IN (SELECT id FROM categories WHERE kind = 'debt')",
+        _ => fail Bad { msg: "Không tìm thấy" },
+    }
+    sql"SELECT t.id, t.wallet_id, t.category_id, t.amount, t.note, t.date, t.person, t.event_id, t.exclude, t.ref_id, t.group_id, t.author, t.created, t.vnd, t.deposit_id, t.phone, t.due, t.remind FROM transactions t JOIN wallets w ON w.id = t.wallet_id WHERE $pick ORDER BY +t.date DESC, t.created DESC, t.id DESC".query_as<Entry>()?
+}
+
+pub fn debts() -> Vec<Debt> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT t.id, c.special, t.person, t.note, t.date, t.wallet_id, t.amount, coalesce((SELECT sum(r.amount) FROM transactions r WHERE r.ref_id = t.id), 0) AS paid, t.phone, t.due, t.remind FROM transactions t JOIN categories c ON c.id = t.category_id WHERE t.category_id IN (SELECT id FROM categories WHERE special IN ('debt', 'loan')) ORDER BY +t.date DESC, t.created DESC, t.id DESC".query_as<Debt>()?
+}
+
+/// Khoản trả/thu nợ phải trỏ tới đúng loại nợ và không vượt quá phần còn lại.
+priv fn check_repayment(e: Entry, c: Category) needs { sql.Db } fails { sql.Error, Bad } {
+    let want: str = if c.special == "repay" { "debt" } else if c.special == "collect" { "loan" } else { "" }
+    if want == "" {
+        if e.ref_id != 0 { fail Bad { msg: "Nhóm này không gắn với khoản nợ" } }
+        return
+    }
+    if e.ref_id == 0 { fail Bad { msg: "Hãy chọn khoản nợ trong mục Sổ nợ" } }
+    let origin: Entry = entry(e.ref_id)?
+    if category(origin.category_id)?.special != want { fail Bad { msg: "Khoản nợ không khớp" } }
+    if wallet_unit(origin.wallet_id)? != wallet_unit(e.wallet_id)? { fail Bad { msg: "Hãy dùng ví cùng loại tiền với khoản nợ" } }
+    let paid: i64 = sql"SELECT coalesce(sum(amount), 0) FROM transactions WHERE ref_id = ${e.ref_id} AND id <> ${e.id}".scalar<i64>()?
+    if e.amount > origin.amount - paid {
+        if !is_late()? { fail Bad { msg: "Số tiền vượt quá phần nợ còn lại" } }
+        let who: str = if origin.person == "" { "Khoản nợ ngày ${origin.date}" } else { "Khoản nợ với ${origin.person}" }
+        notice("overpaid", "$who được trả hai lần khi chưa đồng bộ nên đã trả dư. App giữ cả hai, hãy xoá bớt nếu nhập trùng.", "", std.text.show(origin.id))?
+    }
+}
+
+/// Số điện thoại chỉ gồm chữ số, bỏ mã nước +84, để cùng một người luôn ra cùng một số.
+pub fn clean_phone(raw: str) -> str fails { Bad } {
+    let out: str = ""
+    for b in std.bytes.of_str(raw) { if b >= '0' && b <= '9' { out.push_byte(b) } }
+    if out == "" { return "" }
+    if out.starts_with("84") && out.len() >= 11 { out = "0${out[2..out.len()]}" }
+    if out.len() < 3 || out.len() > 15 { fail Bad { msg: "Số điện thoại không hợp lệ" } }
+    out
+}
+
+pub fn save_entry(e: Entry) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
+    let unit: str = wallet_unit(e.wallet_id)?
+    check_money(e.amount, unit)?
+    let date: str = clean_date(e.date)?
+    let c: Category = category(e.category_id)?
+    if c.special == "transfer_in" || c.special == "transfer_out" { fail Bad { msg: "Hãy dùng mục Chuyển tiền" } }
+    check_repayment(e, c)?
+    let note: str = e.note.trim()
+    let person: str = e.person.trim()
+    if note.len() > 2000 || person.len() > 200 { fail Bad { msg: "Ghi chú quá dài" } }
+    let phone: str = clean_phone(e.phone)?
+    // Ngày hẹn trả chỉ có nghĩa với khoản vay và cho vay.
+    let owes: bool = c.special == "debt" || c.special == "loan"
+    let due: str = if owes && e.due != "" { clean_date(e.due)? } else { "" }
+    if due != "" && due < date { fail Bad { msg: "Ngày hẹn trả phải từ ngày vay trở đi" } }
+    if e.remind < 0 || e.remind > 60 { fail Bad { msg: "Số ngày nhắc trước không hợp lệ" } }
+    let remind: i64 = if due == "" { 0 } else { e.remind }
+    let vnd: i64 = priced(e.wallet_id, e.amount, date)?
+    if e.id == 0 {
+        return sql"INSERT INTO transactions(id, wallet_id, category_id, amount, vnd, note, date, person, phone, due, remind, event_id, exclude, ref_id, created, author) VALUES(${new_id()?}, ${e.wallet_id}, ${c.id}, ${e.amount}, $vnd, $note, $date, $person, $phone, $due, $remind, ${e.event_id}, ${e.exclude}, ${e.ref_id}, (SELECT at FROM ctx), (SELECT actor FROM ctx)) RETURNING id".scalar<i64>()?
+    }
+    let old: Entry = entry(e.id)?
+    if old.group_id != 0 { fail Bad { msg: "Hãy sửa trong mục Chuyển tiền" } }
+    let paid: i64 = sql"SELECT coalesce(sum(amount), 0) FROM transactions WHERE ref_id = ${e.id}".scalar<i64>()?
+    if paid > 0 && old.category_id != c.id { fail Bad { msg: "Khoản nợ đã có lần trả, không đổi nhóm được" } }
+    if paid > 0 && wallet_unit(old.wallet_id)? != unit { fail Bad { msg: "Khoản nợ đã có lần trả, không đổi loại tiền được" } }
+    if paid > e.amount {
+        if !is_late()? { fail Bad { msg: "Số tiền nhỏ hơn phần đã trả" } }
+        notice("overpaid", "Khoản nợ ngày $date được sửa nhỏ hơn phần đã trả khi chưa đồng bộ. Hãy kiểm tra lại số tiền.", "", std.text.show(e.id))?
+    }
+    let _ = sql"UPDATE transactions SET wallet_id = ${e.wallet_id}, category_id = ${c.id}, amount = ${e.amount}, vnd = $vnd, note = $note, date = $date, person = $person, phone = $phone, due = $due, remind = $remind, event_id = ${e.event_id}, exclude = ${e.exclude}, ref_id = ${e.ref_id} WHERE id = ${e.id}".exec()?
+    e.id
+}
+
+/// Xoá giao dịch, kèm các lần trả nợ của nó, hoặc cả bộ nếu là chuyển tiền.
+pub fn delete_entry(id: i64) needs { sql.Db } fails { sql.Error, Bad } {
+    let e: Entry = entry(id)?
+    if e.group_id != 0 {
+        let _ = sql"DELETE FROM transactions WHERE group_id = ${e.group_id}".exec()?
+        return
+    }
+    let _ = sql"DELETE FROM transactions WHERE id = $id OR ref_id = $id".exec()?
+}
+
+/// Tạo hoặc sửa (khi `id` là mã bộ) một lần chuyển tiền: giao dịch đi, giao dịch đến, và phí nếu có.
+/// Cả bộ chung `group_id` và luôn thay đổi cùng nhau. Hai ví khác loại tiền thì cần `received`; hai đầu
+/// mang cùng một giá trị bằng đồng theo tỷ giá thật của lần đó, nên đổi tiền không sinh ra thu hay chi.
+pub fn transfer(t: Transfer) -> i64 needs { sql.Db } fails { sql.Error, Bad } {
+    if t.from == t.to { fail Bad { msg: "Hãy chọn hai ví khác nhau" } }
+    let unit: str = wallet_unit(t.from)?
+    let to_unit: str = wallet_unit(t.to)?
+    check_money(t.amount, unit)?
+    if t.fee != 0 { check_money(t.fee, unit)? }
+    let got: i64 = if unit == to_unit { t.amount } else { t.received }
+    if got <= 0 { fail Bad { msg: "Hãy nhập số nhận được" } }
+    check_money(got, to_unit)?
+    let date: str = clean_date(t.date)?
+    let vnd: i64 = if unit == "VND" { t.amount } else if to_unit == "VND" { got } else { priced(t.from, t.amount, date)? }
+    if vnd == 0 { vnd = priced(t.to, got, date)? }
+    let note: str = t.note.trim()
+    if note.len() > 2000 { fail Bad { msg: "Ghi chú quá dài" } }
+    let out_cat: i64 = special_id("transfer_out")?
+    let in_cat: i64 = special_id("transfer_in")?
+    let gid: i64 = t.id
+    if gid == 0 {
+        gid = new_id()?
+        let _ = sql"INSERT INTO transactions(id, wallet_id, category_id, amount, vnd, note, date, exclude, group_id, created, author) VALUES($gid, ${t.from}, $out_cat, ${t.amount}, $vnd, $note, $date, ${t.exclude}, $gid, (SELECT at FROM ctx), (SELECT actor FROM ctx))".exec()?
+        let _ = sql"INSERT INTO transactions(id, wallet_id, category_id, amount, vnd, note, date, exclude, group_id, created, author) VALUES(${new_id()?}, ${t.to}, $in_cat, $got, $vnd, $note, $date, ${t.exclude}, $gid, (SELECT at FROM ctx), (SELECT actor FROM ctx))".exec()?
+    } else {
+        let legs: i64 = sql"SELECT count(*) FROM transactions WHERE group_id = $gid AND category_id IN ($out_cat, $in_cat)".scalar<i64>()?
+        if legs != 2 { fail Bad { msg: "Lần chuyển tiền này không còn tồn tại" } }
+        let _ = sql"UPDATE transactions SET wallet_id = ${t.from}, amount = ${t.amount}, vnd = $vnd, note = $note, date = $date, exclude = ${t.exclude} WHERE group_id = $gid AND category_id = $out_cat".exec()?
+        let _ = sql"UPDATE transactions SET wallet_id = ${t.to}, amount = $got, vnd = $vnd, note = $note, date = $date, exclude = ${t.exclude} WHERE group_id = $gid AND category_id = $in_cat".exec()?
+    }
+    let fee_cat: i64 = special_id("fee")?
+    let fee_vnd: i64 = priced(t.from, t.fee, date)?
+    let had_fee: i64 = sql"SELECT count(*) FROM transactions WHERE group_id = $gid AND category_id = $fee_cat".scalar<i64>()?
+    if t.fee == 0 {
+        let _ = sql"DELETE FROM transactions WHERE group_id = $gid AND category_id = $fee_cat".exec()?
+    } else if had_fee > 0 {
+        let _ = sql"UPDATE transactions SET wallet_id = ${t.from}, amount = ${t.fee}, vnd = $fee_vnd, date = $date WHERE group_id = $gid AND category_id = $fee_cat".exec()?
+    } else {
+        let _ = sql"INSERT INTO transactions(id, wallet_id, category_id, amount, vnd, note, date, group_id, created, author) VALUES(${new_id()?}, ${t.from}, $fee_cat, ${t.fee}, $fee_vnd, ${"Phí chuyển tiền"}, $date, $gid, (SELECT at FROM ctx), (SELECT actor FROM ctx))".exec()?
+    }
+    gid
+}
+
+/// Bản cũ của giao dịch trước một lần sửa (`edit`) hoặc xoá (`delete`); `old` là JSON.
+@derive(std.Json, sql.Row)
+pub struct Change { pub id: i64, pub row_id: i64, pub op: str, pub actor: str, pub at: i64, pub old: str }
+
+/// `tx` là mã giao dịch, hoặc 0 để lấy 200 thay đổi mới nhất.
+pub fn changes(tx: i64) -> Vec<Change> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, row_id, op, actor, at, old FROM history WHERE tbl = 'transactions' AND ($tx = 0 OR row_id = $tx) ORDER BY id DESC LIMIT 200".query_as<Change>()?
+}
+
+const ADJUST_NOTE: str = "Điều chỉnh số dư"
+
+/// Đưa số dư ví về `balance` bằng một giao dịch không tính vào báo cáo.
+pub fn adjust(a: Adjust) needs { sql.Db } fails { sql.Error, Bad } {
+    let today: str = clean_date(a.today)?
+    let unit: str = wallet_unit(a.wallet_id)?
+    if a.balance > max_of(unit) || a.balance < 0 - max_of(unit) { fail Bad { msg: "Số dư quá lớn" } }
+    for w in wallets(today)? {
+        if w.id != a.wallet_id { continue }
+        let late: bool = is_late()?
+        let diff: i64 = if late { a.diff } else { a.balance - w.balance }
+        if diff == 0 { return }
+        if late {
+            let others: i64 = sql"SELECT count(*) FROM transactions WHERE wallet_id = ${w.id} AND note = ${ADJUST_NOTE} AND rev > (SELECT base FROM ctx) AND rev NOT IN (SELECT rev FROM ops WHERE device = (SELECT device FROM ctx))".scalar<i64>()?
+            if others > 0 { notice("adjust", "Số dư ví ${w.name} được chỉnh ở hai máy khi chưa đồng bộ. App giữ cả hai lần, hãy đối chiếu lại số dư.", "", std.text.show(w.id))? }
+        }
+        let cat: i64 = special_id(if diff > 0 { "other_in" } else { "other_out" })?
+        let size: i64 = if diff > 0 { diff } else { 0 - diff }
+        let _ = sql"INSERT INTO transactions(id, wallet_id, category_id, amount, vnd, note, date, exclude, created, author) VALUES(${new_id()?}, ${w.id}, $cat, $size, ${priced(w.id, size, today)?}, ${ADJUST_NOTE}, $today, 1, (SELECT at FROM ctx), (SELECT actor FROM ctx))".exec()?
+        return
+    }
+    fail Bad { msg: "Chưa chọn ví" }
+}
