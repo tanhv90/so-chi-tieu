@@ -154,7 +154,7 @@ Phần này cần khoá Claude API và tính tiền theo số lần dùng. Khôn
    ```
 
    Đã đổi `AI_PORT` thì thay 3001 bằng cổng đó.
-4. Mở lại app trên điện thoại, bấm nút mic ở Tổng quan, cho phép dùng micro, rồi nói liền nhiều khoản: "ăn sáng 20 nghìn, cà phê 30 nghìn, rút ngân hàng 1 triệu ra tiền mặt".
+4. Mở lại app trên điện thoại, bấm nút mic ở Tổng quan, cho phép dùng micro, rồi nói liền nhiều khoản: "ăn sáng 20 nghìn, cà phê 30 nghìn, rút ngân hàng 1 triệu ra tiền mặt". Nói xong, bấm vào chữ để sửa nếu cần, rồi bấm **Tách thành từng khoản**. Chưa bấm thì chưa gửi gì tới Claude.
 5. App hiện danh sách khoản gợi ý. Bấm vào khoản nào sai để sửa. Với từng khoản, bấm **Đồng ý** để ghi hoặc **Bỏ**; hoặc dùng **Đồng ý hết** và **Bỏ hết** ở cuối màn hình. Chưa đồng ý thì chưa có gì được ghi.
 
 Trả nợ và thu nợ vẫn phải nhập trong Sổ nợ. **Từ ảnh:** bấm nút máy ảnh phía trên nút mic, rồi **Chụp ảnh** hoặc **Chọn ảnh** (tối đa 5 ảnh một lần). Dùng được hoá đơn, biên lai, ảnh chụp màn hình chuyển khoản hoặc lịch sử giao dịch. Kết quả hiện trong cùng danh sách để bạn đồng ý hay bỏ; bấm vào ảnh nhỏ để phóng to mà đối chiếu.

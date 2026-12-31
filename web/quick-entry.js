@@ -103,7 +103,8 @@ function talkPage(photo = false) {
         if (!page.el.isConnected) return
         if (s) show(s)
         error = bad || (s ? '' : 'Chưa nghe thấy gì')
-        return s && !bad ? guard(split) : page.again()
+        // Dừng ở đây để người dùng sửa chữ; chỉ gửi khi họ bấm nút.
+        return page.again()
       } })
     } catch { ear = null; error = 'Chưa mở được micro, hãy bấm lại' }
     return page.again()
@@ -206,9 +207,9 @@ function talkPage(photo = false) {
         ${error && h`<p class="red" style="padding:0 20px 8px" role="alert">${error}</p>`}
         ${working ? h`<p class="mute" style="padding:16px 20px;text-align:center" role="status">Đang đọc ảnh…</p>` : h`<div class="shots">${matchMedia('(pointer:coarse)').matches && h`<button data-a="shoot">${icon('camera')}Chụp ảnh</button>`}<button data-a="choose">${icon('image')}Chọn ảnh</button></div><p class="mute" style="padding:0 20px;text-align:center">Hoá đơn, biên lai, ảnh chụp màn hình chuyển khoản hoặc lịch sử giao dịch. Chọn được ${PHOTOS} ảnh một lần.</p>`}
         ${items.length > 0 && !working && h`<div style="text-align:center"><button class="link" data-a="list">Quay lại ${items.length} khoản đã tách</button></div>`}`
-      : saying ? h`<div class="card pad"><label for="said" class="mute">${ear ? 'Đang nghe…' : 'Câu của bạn'}</label><textarea id="said" name="said" rows="4" placeholder="Ăn sáng 20 nghìn, cà phê 30 nghìn, chuyển 1 triệu từ ACB sang tiền mặt" ${ear || working ? 'readonly' : ''}>${text}</textarea></div>
+      : saying ? h`<div class="card pad"><label for="said" class="mute">${ear ? 'Đang nghe…' : text.trim() && !working ? 'Bấm vào chữ để sửa nếu cần' : 'Câu của bạn'}</label><textarea id="said" name="said" rows="4" placeholder="Ăn sáng 20 nghìn, cà phê 30 nghìn, chuyển 1 triệu từ ACB sang tiền mặt" ${ear || working ? 'readonly' : ''}>${text}</textarea></div>
         ${error && h`<p class="red" style="padding:0 20px 8px" role="alert">${error}</p>`}
-        ${Ear ? h`<div class="talk"><button class="${ear ? 'on' : ''}" data-a="${ear ? 'done' : 'talk'}" ${working ? 'disabled' : ''} aria-label="${ear ? 'Nói xong' : 'Bắt đầu nói'}">${icon(ear ? 'check' : 'mic')}</button><p class="mute">${working ? 'Đang tách khoản…' : ear ? 'Bấm khi nói xong' : 'Bấm để nói. Nói nhiều khoản một lúc cũng được.'}</p></div>` : h`<p class="mute" style="padding:0 20px">Trình duyệt này không nhận giọng nói. Bạn gõ chữ, hoặc dùng nút mic trên bàn phím.</p>`}
+        ${Ear ? h`<div class="talk"><button class="${ear ? 'on' : ''}" data-a="${ear ? 'done' : 'talk'}" ${working ? 'disabled' : ''} aria-label="${ear ? 'Nói xong' : 'Bắt đầu nói'}">${icon(ear ? 'check' : 'mic')}</button><p class="mute">${working ? 'Đang tách khoản…' : ear ? 'Bấm khi nói xong' : text.trim() ? 'Bấm để nói thêm' : 'Bấm để nói. Nói nhiều khoản một lúc cũng được.'}</p></div>` : h`<p class="mute" style="padding:0 20px">Trình duyệt này không nhận giọng nói. Bạn gõ chữ, hoặc dùng nút mic trên bàn phím.</p>`}
         ${items.length > 0 && !ear && !working && h`<div style="text-align:center"><button class="link" data-a="list">Quay lại ${items.length} khoản đã tách</button></div>`}`
       : h`${strip(p => p.done)}${told && h`<p class="mute told">Bạn nói: “${told}”</p>`}${items.length ? h`<div class="cap"><h2>${items.length} khoản gợi ý</h2></div><div class="card">${items.map(row)}</div>` : empty(photo ? 'camera' : 'mic', 'Không còn khoản nào')}${skipped.length > 0 && h`<div class="cap"><h2>Chưa ghi được</h2></div><div class="card pad">${skipped.map(s => h`<p class="mute">${s}</p>`)}</div>`}<div class="more"><button class="link" data-a="again">Nói thêm</button><button class="link" data-a="photo">Thêm ảnh</button></div>`,
     // Ở trang chọn ảnh thì chỉ có nút cuối màn hình khi còn ảnh chưa đọc được.
