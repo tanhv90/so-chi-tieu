@@ -70,7 +70,8 @@ const Lock = (() => {
     if (!v) { asking?.abort(); if (el.open) el.close(); el.innerHTML = ''; return }
     el.innerHTML = v.form || `<img src="/logo.svg" alt=""><h1>${v.title}</h1><p class="mute" role="status"></p><div class="pins" aria-hidden="true">${'<i></i>'.repeat(4)}</div>
       <div class="keys">${shuffled().map((n, i) => (i === 9 ? v.finger ? `<button data-k="finger" class="plain" aria-label="Dùng vân tay">${icon('fingerprint')}</button>` : '<span></span>' : '') + `<button data-k="${n}">${n}</button>`).join('')}<button data-k="del" class="plain" aria-label="Xoá một số">${icon('delete')}</button></div>
-      <div class="more">${v.finger ? '<button data-k="finger" class="link typed">Dùng vân tay</button>' : ''}${v.forgot ? '<button data-k="forgot" class="link">Quên mã?</button>' : ''}${v.cancel ? '<button data-k="cancel" class="link">Huỷ</button>' : ''}</div>`
+      <p class="mute typed">Bấm số trên màn hình hoặc gõ bàn phím đều được</p>
+      <div class="more">${v.forgot ? '<button data-k="forgot" class="link">Quên mã?</button>' : ''}${v.cancel ? '<button data-k="cancel" class="link">Huỷ</button>' : ''}</div>`
     if (!el.open) el.showModal()
     if (v.form) return el.querySelector('input').focus()
     el.focus()

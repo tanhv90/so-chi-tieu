@@ -257,11 +257,11 @@ textarea{display:block;width:100%;margin-top:6px;border:0;background:none;outlin
 #lock .keys.off button:not([data-k=finger]){opacity:.4}
 #lock .more{gap:28px;margin-top:22px}
 #lock .more button{min-height:44px;padding:0 8px}
-#lock .typed{display:none}
+#lock .typed{display:none;margin-top:18px;font-size:13px}
 #lock form{width:100%;max-width:400px}
 #lock form .card{margin:18px 0 0;text-align:start}
 #lock form .btn{margin-top:8px}
-@media(max-height:620px){#lock .keys{grid-template-columns:repeat(3,60px);gap:8px 20px}#lock .keys button{height:60px}#lock>img{width:44px;margin-bottom:8px}#lock .pins{margin:8px 0 14px}#lock .more{margin-top:8px}}
+@media(max-height:700px){#lock .keys{grid-template-columns:repeat(3,60px);gap:8px 20px}#lock .keys button{height:60px}#lock>img{width:44px;margin-bottom:8px}#lock .pins{margin:8px 0 14px}#lock .more{margin-top:8px}#lock .typed{margin-top:10px}}
 
 /* ---------- Máy tính, máy tính bảng: menu bên trái, nội dung nhiều cột, trang con là ngăn bên phải ---------- */
 .pc{--side:224px;--hover:color-mix(in srgb,var(--ink) 5%,transparent)}
@@ -306,4 +306,4 @@ textarea{display:block;width:100%;margin-top:6px;border:0;background:none;outlin
 .pc .cols .cap{min-height:48px}
 .pc .chart text{font-size:8.5px}
 .pc #lock{max-width:none;margin:0;border-radius:0}
-@media(hover:hover) and (pointer:fine){.pc #lock .keys{display:none}.pc #lock .typed{display:block}}
+@media(hover:hover) and (pointer:fine){.pc #lock .typed{display:block}}
