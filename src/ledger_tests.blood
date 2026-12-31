@@ -411,6 +411,44 @@ test "tất toán sớm, rút một phần, lãi tháng và lãi trả trước"
     }
 }
 
+fn refuses(d: Deposit, today: str) -> bool needs { sql.Db } {
+    try { let _ = save_deposit(d, today, true)?; false } catch { Bad { .. } => true, _ => false }
+}
+
+test "sửa ngày gửi và kỳ hạn khi sổ chưa nhận lãi" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let w = wallet_named("ABC", 100_000_000)?
+        let a = save_deposit(book(w, "end", "close"), "2026-03-15", false)?
+        let _ = save_deposit(Deposit { id: a, rate: 500, start_date: "2026-02-10", term: 3, ..book(w, "end", "close") }, "2026-03-15", true)?
+        let d = deposit(a)?
+        assert d.start_date == "2026-02-10" && d.end_date == "2026-05-10" && d.next_date == "2026-05-10" && d.expect == interest_of(100_000_000, 500, 89)
+        assert find_wallet(w)?.balance == 100_000_000 && find_wallet(w)?.locked == 100_000_000 && tx_count()? == 0
+        // Kỳ đã qua, ngày ở tương lai và kỳ hạn sai đều bị từ chối, sổ giữ nguyên.
+        assert refuses(Deposit { id: a, term: 2, ..book(w, "end", "close") }, "2026-03-15")
+        assert refuses(Deposit { id: a, start_date: "2026-03-16", ..book(w, "end", "close") }, "2026-03-15")
+        assert refuses(Deposit { id: a, term: 0, ..book(w, "end", "close") }, "2026-03-15")
+        assert deposit(a)?.end_date == "2026-05-10"
+        // Kỳ tính theo ngày, rồi đáo hạn đúng ngày mới và chỉ ghi lãi một lần.
+        let _ = save_deposit(Deposit { id: a, start_date: "2026-02-10", term: 60, term_unit: "day", ..book(w, "end", "close") }, "2026-03-15", true)?
+        assert deposit(a)?.end_date == "2026-04-11"
+        catch_up("2026-05-20")?
+        assert tx_count()? == 1 && deposit(a)?.closed_date == "2026-04-11" && find_wallet(w)?.balance == 100_000_000 + interest_of(100_000_000, 600, 60)
+        delete_deposit(a)?
+        // Lãi tháng: lùi ngày gửi thì các tháng cũ coi như có sẵn trong số dư; đã nhận lãi thì không đổi được nữa.
+        let m = save_deposit(Deposit { start_date: "2026-03-10", ..book(w, "month", "close") }, "2026-03-15", false)?
+        assert refuses(Deposit { id: m, start_date: "2026-03-10", term: 90, term_unit: "day", ..book(w, "month", "close") }, "2026-03-15")
+        let _ = save_deposit(Deposit { id: m, ..book(w, "month", "close") }, "2026-03-15", true)?
+        assert tx_count()? == 0 && deposit(m)?.next_date == "2026-04-01" && deposit(m)?.paid == interest_of(100_000_000, 600, 59)
+        assert refuses(Deposit { id: m, term: 12, ..book(w, "month", "close") }, "2026-03-15")
+        let _ = save_deposit(Deposit { id: m, name: "Tên mới", ..book(w, "month", "close") }, "2026-03-15", true)?
+        assert deposit(m)?.name == "Tên mới"
+        delete_deposit(m)?
+        let u = save_deposit(book(w, "start", "close"), "2026-01-01", false)?
+        assert refuses(Deposit { id: u, term: 12, ..book(w, "start", "close") }, "2026-01-01")
+    }
+}
+
 test "loại tiền không có số lẻ, giá tính cho 100 đơn vị" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_db()?

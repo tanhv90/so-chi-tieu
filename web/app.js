@@ -1308,20 +1308,22 @@ function depositForm(init = {}) {
   if (!banks.length) return toast('Hãy tạo ví ngân hàng trước')
   const m = { id: 0, wallet_id: (banks.find(w => w.icon === 'landmark') || banks[0]).id, name: 'Sổ tiết kiệm', principal: 0, rate: 0, early_rate: 10, start_date: today(), term: 6, term_unit: 'month', payout: 'end', on_end: 'close', note: '', past: true, ...init }
   const was = init.id ? init.principal : 0
+  /** Ngày gửi và kỳ hạn chỉ đổi được khi sổ chưa nhận lãi, vì lãi đã ghi tính theo kỳ cũ. */
+  const loose = !m.id || !m.paid && !m.step && !m.earned
   const preview = () => {
     if (!m.principal || !m.rate || !m.term || !m.start_date) return 'Nhập số tiền, lãi suất và kỳ hạn để xem lãi dự kiến.'
     const end = m.term_unit === 'month' ? addMonths(m.start_date, m.term) : plus(m.start_date, m.term), u = unitOf(m.wallet_id)
-    if (!m.id && end <= today()) return `Kỳ này đã đáo hạn ngày ${dmy(end)}. Hãy nhập kỳ đang gửi: ngày bắt đầu kỳ mới và số tiền gốc hiện tại.`
+    if (loose && end <= today()) return `Kỳ này đã đáo hạn ngày ${dmy(end)}. Hãy nhập kỳ đang gửi: ngày bắt đầu kỳ mới và số tiền gốc hiện tại.`
     return `Đáo hạn ${dmy(end)}, lãi cả kỳ khoảng ${plain(interest(m.principal, m.rate, gap(m.start_date, end)), u)} ${UNITS[u].sign}.`
   }
   const page = {
     title: m.id ? 'Sửa sổ tiết kiệm' : 'Mở sổ tiết kiệm',
     body() {
-      const w = wal(m.wallet_id), past = !m.id && m.start_date < today() && m.payout !== 'end'
+      const w = wal(m.wallet_id), past = loose && m.start_date < today() && m.payout !== 'end'
       return h`<div class="card">${amountField(m.principal, 'Tiền gửi', { name: 'principal', unit: w.unit })}${m.id ? '' : pickField('wallet', dot(w), `Lấy từ ví, dùng được ${money(w.balance - w.locked, w.unit)}`, w.name)}${textField('piggy-bank', 'name', 'Tên sổ', m.name)}</div>
-        <div class="card">${rateField('rate', 'Lãi suất', m.rate)}${rateField('early_rate', 'Lãi suất nếu rút sớm', m.early_rate)}${!m.id && h`${textField('calendar', 'start_date', 'Ngày gửi', m.start_date, 'date', `required max="${today()}"`)}${textField('calendar-days', 'term', 'Kỳ hạn', m.term || '', 'number', 'min="1"')}${selectField('repeat', 'term_unit', 'Tính theo', m.term_unit, { month: 'Tháng', day: 'Ngày' })}${selectField('banknote', 'payout', 'Nhận lãi', m.payout, m.term_unit === 'day' ? { end: PAYOUT.end, start: PAYOUT.start } : PAYOUT)}`}${selectField('rotate-ccw', 'on_end', 'Khi đáo hạn', m.on_end, m.payout === 'end' ? ON_END : { close: 'Trả gốc về ví', principal: ON_END.principal })}${textField('message-square-text', 'note', 'Ghi chú', m.note)}</div>
+        <div class="card">${rateField('rate', 'Lãi suất', m.rate)}${rateField('early_rate', 'Lãi suất nếu rút sớm', m.early_rate)}${loose && h`${textField('calendar', 'start_date', 'Ngày gửi', m.start_date, 'date', `required max="${today()}"`)}${textField('calendar-days', 'term', 'Kỳ hạn', m.term || '', 'number', 'min="1"')}${selectField('repeat', 'term_unit', 'Tính theo', m.term_unit, m.id && m.payout === 'month' ? { month: 'Tháng' } : { month: 'Tháng', day: 'Ngày' })}`}${!m.id && h`${selectField('banknote', 'payout', 'Nhận lãi', m.payout, m.term_unit === 'day' ? { end: PAYOUT.end, start: PAYOUT.start } : PAYOUT)}`}${selectField('rotate-ccw', 'on_end', 'Khi đáo hạn', m.on_end, m.payout === 'end' ? ON_END : { close: 'Trả gốc về ví', principal: ON_END.principal })}${textField('message-square-text', 'note', 'Ghi chú', m.note)}</div>
         ${past && h`<div class="card">${checkField('past', 'Lãi đã nhận trước hôm nay có sẵn trong số dư', m.past, 'Bật thì app không ghi lại các khoản lãi cũ')}</div>`}
-        <p id="preview" style="padding:0 16px 12px">${preview()}</p>${!m.id && h`<p class="mute" style="padding:0 16px 12px">Tiền gửi vẫn nằm trong số dư ví và chuyển sang phần đang khoá. Nếu sổ có từ trước, số dư ví phải gồm cả khoản này.</p>`}`
+        <p id="preview" style="padding:0 16px 12px">${preview()}</p>${!m.id && h`<p class="mute" style="padding:0 16px 12px">Tiền gửi vẫn nằm trong số dư ví và chuyển sang phần đang khoá. Nếu sổ có từ trước, số dư ví phải gồm cả khoản này.</p>`}${!loose && h`<p class="mute" style="padding:0 16px 12px">Sổ đã nhận lãi nên không đổi được tiền gốc, ngày gửi và kỳ hạn.</p>`}`
     },
     live() { const el = $('#preview', page.el); if (el) el.textContent = preview() },
     foot: () => saveBtn(m.id ? 'Lưu' : 'Mở sổ'),
@@ -1337,7 +1339,7 @@ function depositForm(init = {}) {
       wallet: () => pickWallet(id => { const w = wal(id); if (w.kind !== 'basic' || isGold(w.unit)) throw new Error('Chọn ví cơ bản bằng tiền đồng hoặc ngoại tệ'); if (w.unit !== unitOf(m.wallet_id)) m.principal = 0; m.wallet_id = id; page.again() }),
       save: () => {
         if (m.id && was !== m.principal && m.paid) throw new Error('Sổ đã nhận lãi nên không đổi được tiền gốc')
-        return commit(`/api/deposits?today=${today()}&past=${!m.id && m.past && m.start_date < today() ? 1 : 0}`, 'POST', m, m.id ? 'Đã lưu sổ' : 'Đã mở sổ tiết kiệm')
+        return commit(`/api/deposits?today=${today()}&past=${m.past && m.start_date < today() ? 1 : 0}`, 'POST', m, m.id ? 'Đã lưu sổ' : 'Đã mở sổ tiết kiệm')
       },
     },
   }
