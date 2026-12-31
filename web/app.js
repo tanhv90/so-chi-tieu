@@ -908,7 +908,7 @@ function openDate(box) {
     $('[data-y="-1"]', el).disabled = y <= MIN_YEAR
     $('[data-y="1"]', el).disabled = y >= MAX_YEAR || over(String(y + 1))
     const pick = months ? input.value : at
-    const top = h`<div class="mon">${[...Array(12).keys()].map(i => { const v = `${y}-${pad(i + 1)}`; return h`<button data-m="${i + 1}" aria-label="Tháng ${i + 1}" aria-pressed="${v === pick}" class="${v === now.slice(0, 7) ? 'now' : ''}" ${over(v) ? 'disabled' : ''}>Th ${i + 1}</button>` })}</div>`
+    const top = h`<div class="mon"><span>Tháng</span><div>${[...Array(12).keys()].map(i => { const v = `${y}-${pad(i + 1)}`; return h`<button data-m="${i + 1}" aria-label="Tháng ${i + 1}" aria-pressed="${v === pick}" class="${v === now.slice(0, 7) ? 'now' : ''}" ${over(v) ? 'disabled' : ''}>${i + 1}</button>` })}</div></div>`
     const count = new Date(y, m, 0).getDate(), lead = (new Date(y, m - 1, 1).getDay() + 6) % 7
     $('.grid', el).innerHTML = h`${top}${!months && h`<div class="days">${['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'].map(x => h`<span>${x}</span>`)}${Array(lead).fill(h`<i></i>`)}${[...Array(count).keys()].map(i => { const v = `${at}-${pad(i + 1)}`; return h`<button data-d="${v}" aria-label="${longDay(v)}" aria-pressed="${v === input.value}" class="${v === now ? 'now' : ''}" ${over(v) ? 'disabled' : ''}>${i + 1}</button>` })}</div>`}`
   }
