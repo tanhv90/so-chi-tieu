@@ -99,6 +99,13 @@ function range(mode, off) {
 // ---------- Dữ liệu ----------
 const S = { me: '', members: [], backup: {}, wallets: [], categories: [], budgets: [], events: [], schedules: [], debts: [], deposits: [], prices: [], plans: [], notices: [], set: {}, hide: false, day: '' }
 const ui = { tab: 'home', wallet: 0, mode: 'month', off: 0, byCat: false, cal: false, trend: 'expense', top: 'month', budgetTab: '', done: false, tael: false, asset: 'cash' }
+/** Cách xem tab Sổ giao dịch của riêng máy này, giữ qua lần mở sau. Không giữ `off`: mở app lên thì về kỳ hiện tại. */
+const BOOK_VIEW = 'book_view'
+try {
+  const v = JSON.parse(localStorage[BOOK_VIEW] || '{}')
+  Object.assign(ui, { wallet: Number(v.wallet) || 0, mode: Object.hasOwn(MODES, v.mode) ? v.mode : 'month', byCat: v.byCat === true, cal: v.cal === true })
+} catch { localStorage.removeItem(BOOK_VIEW) }
+const keepBookView = () => { try { localStorage[BOOK_VIEW] = JSON.stringify({ wallet: ui.wallet, mode: ui.mode, byCat: ui.byCat, cal: ui.cal }) } catch { /* máy hết chỗ thì chỉ mất phần nhớ */ } }
 
 async function sync() {
   const t = today()
@@ -765,6 +772,7 @@ tabs.book = {
     })}</div>`
   },
   after(el) {
+    keepBookView()
     const b = $('.tabs [aria-pressed=true]', el), box = $('.tabs', el)
     if (b) box.scrollLeft = b.offsetLeft - (box.clientWidth - b.offsetWidth) / 2
   },
@@ -1962,7 +1970,7 @@ function settingsPage() {
 /** Xoá trắng cần có mạng: xoá ở máy chủ trước, rồi mới bỏ bản trong máy và tải lại bản mới. */
 async function wipeAll(key) {
   await api('/api/data', 'DELETE', { key })
-  clearTimeout(snapTimer); localStorage.removeItem('snapshot')
+  clearTimeout(snapTimer); localStorage.removeItem('snapshot'); localStorage.removeItem(BOOK_VIEW)
   if (local.on) { await Store.lock('sync', () => Store.lock('ledger', Store.wipe)); Object.assign(local, { on: false, image: null, queue: [] }) }
   ui.tab = 'home'; ui.wallet = 0
   await back(stack.length)
@@ -2129,7 +2137,9 @@ async function start() {
   step('đọc sổ trong máy')
   if (canKeep) core().catch(() => {}) // nạp song song với việc đọc sổ
   if (!local.on && !await openKept()) step('tải sổ từ máy tính')
-  await sync(); await drawTab()
+  await sync()
+  if (wal(ui.wallet)?.archived) ui.wallet = 0 // ví đã cất thì không có trong danh sách chọn
+  await drawTab()
   window.started = true
   startKeeping()
   pushCheck().catch(e => console.warn(e.message))
