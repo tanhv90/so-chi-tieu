@@ -41,16 +41,35 @@ const digits = (s, neg) => {
   return neg && s.trim().startsWith('-') ? -n : n
 }
 
-/** Đọc ô nhập tiền. Ngoại tệ và vàng dùng dấu phẩy hoặc chấm cuối cùng làm dấu thập phân. */
-function readMoney(i) {
-  const u = i.dataset.unit || 'VND', neg = i.dataset.money === 'neg'
-  if (!UNITS[u].dec) return digits(i.value, neg)
-  const parts = i.value.replace(/[^\d.,]/g, '').split(/[.,]/)
+/** Một con số gõ trong ô tiền, tính theo đồng, đô, chỉ hay lượng. Ngoại tệ và vàng dùng dấu phẩy hoặc chấm cuối cùng làm dấu thập phân. */
+function readNumber(text, u) {
+  if (!UNITS[u].dec) return digits(text)
+  const parts = text.replace(/[^\d.,]/g, '').split(/[.,]/)
   // Loại tiền có hai số lẻ mà sau dấu cuối là đúng ba chữ số thì dấu đó ngăn hàng nghìn: 1.500 tệ là một nghìn rưỡi.
   const last = parts.length > 1 && !(UNITS[u].dec === 2 && parts.at(-1).length === 3) ? parts.pop() : ''
-  const n = Math.round(Number(`${parts.join('') || 0}.${last || 0}`) * UNITS[u].scale * (isGold(u) && ui.tael ? 10 : 1))
-  return neg && i.value.trim().startsWith('-') ? -n : n
+  return Number(`${parts.join('') || 0}.${last || 0}`)
 }
+/** Tính ô nhập tiền, kể cả khi gõ cả phép tính như `50.000 + 30.000 × 2`: nhân chia trước, cộng trừ sau.
+ *  Phép tính chưa gõ xong thì bỏ dấu cuối. Có `error` thì `n` là 0 và không lưu được. */
+function calculate(i) {
+  const u = i.dataset.unit || 'VND', neg = i.dataset.money === 'neg'
+  const text = i.value.trim(), minus = neg && text.startsWith('-'), nums = [], ops = []
+  for (const x of text.slice(minus ? 1 : 0).replace(/[*x]/gi, '×').replace(/\//g, '÷').replace(/-/g, '−').split(/([+−×÷])/)) {
+    if (/\d/.test(x)) nums.push(x.replace(/[^\d.,]/g, ''))
+    else if (/[+−×÷]/.test(x) && nums.length) ops[nums.length - 1] = x // gõ hai dấu liền nhau thì lấy dấu sau
+  }
+  let sum = 0, term = nums.length ? readNumber(nums[0], u) * (minus ? -1 : 1) : 0, error = ''
+  nums.slice(1).forEach((x, k) => {
+    const v = readNumber(x, u), op = ops[k]
+    if (op === '×') term *= v
+    else if (op === '÷') { if (v) term /= v; else error = 'Không chia được cho 0' }
+    else { sum += term; term = op === '−' ? -v : v }
+  })
+  const n = Math.round((sum + term) * UNITS[u].scale * (isGold(u) && ui.tael ? 10 : 1)) || 0
+  if (ops.length && !error) error = Math.abs(n) >= 1e14 ? 'Số quá lớn' : n < 0 && !neg ? 'Kết quả nhỏ hơn 0' : ''
+  return { n: error ? 0 : n, nums, ops, minus, error, u }
+}
+const readMoney = i => calculate(i).n
 const typed = (n, u) => !n ? '' : !UNITS[u].dec ? num(n) : String(n / UNITS[u].scale / (isGold(u) && ui.tael ? 10 : 1)).replace('.', ',')
 const priceOf = u => S.prices.find(p => p.unit === u)?.price || 0
 const worth = (n, u) => u === 'VND' ? n : Math.round(n * priceOf(u) / (UNITS[u].scale * UNITS[u].lot))
@@ -532,13 +551,42 @@ function bind(el, page) {
   el.addEventListener('input', e => {
     const t = e.target
     if (t.dataset.money != null) {
-      const n = readMoney(t), u = t.dataset.unit || 'VND'
+      const equal = t.value.includes('='), { n, nums, ops, minus, error, u } = calculate(t)
       if (u !== 'VND') $('small.hint', t.parentNode).textContent = hint(n, u)
-      if (UNITS[u].dec) t.value = t.value.replace(/[^\d.,-]/g, '')
+      if (ops.length) t.value = (minus ? '-' : '') + nums.map((x, k) => `${UNITS[u].dec ? x : num(digits(x))}${ops[k] ? ` ${ops[k]}` : ''}`).join(' ')
+      else if (UNITS[u].dec) t.value = t.value.replace(/[^\d.,-]/g, '')
       else t.value = n ? num(n) : t.value.trim() === '-' && t.dataset.money === 'neg' ? '-' : t.value && /\d/.test(t.value) ? '0' : ''
+      showSum(t, error || (nums.length > 1 ? `= ${plain(n, u)}` : ''), ops.length > 0)
+      if (equal) settle(t)
     }
     change(e)
   })
+  el.addEventListener('focusin', e => {
+    const f = e.target.dataset.money != null && e.target.closest('.f')
+    if (!f || $('.ops', f)) return
+    $('.ops', el)?.remove()
+    f.insertAdjacentHTML('beforeend', h`<div class="ops" role="group" aria-label="Phép tính">${[['+', 'Cộng'], ['−', 'Trừ'], ['×', 'Nhân'], ['÷', 'Chia'], ['=', 'Bằng']].map(([v, label]) => h`<button data-a="op" data-v="${v}" aria-label="${label}">${v}</button>`)}</div>`)
+  })
+  // Bấm nút trong ô tiền thì giữ nguyên bàn phím; rời hẳn ô thì phép tính gọn lại thành kết quả.
+  // Hàng phép tính vẫn để đó, vì cất đi là các ô dưới nhảy lên ngay dưới ngón tay đang bấm.
+  el.addEventListener('mousedown', e => { if (e.target.closest('.f.amt button')) e.preventDefault() })
+  el.addEventListener('focusout', e => { if (e.target.dataset.money != null && !e.target.closest('.f').contains(e.relatedTarget)) settle(e.target) })
+}
+/** Kết quả tạm hiện cạnh nhãn của ô, để thấy trước khi bấm bằng. */
+function showSum(i, text, on) {
+  i.classList.toggle('sums', on)
+  const label = $('small', i.parentNode)
+  if (text) label.dataset.sum = text; else delete label.dataset.sum
+}
+function settle(i) {
+  const { n, ops, error, u } = calculate(i)
+  if (!ops.length || error) return
+  i.value = typed(n, u); showSum(i, '', false)
+}
+/** Nút trong ô tiền sửa chữ trong ô rồi báo `input`, đi chung một đường với gõ tay. */
+function editAmount(b, edit) {
+  const i = $('input', b.closest('.f'))
+  i.value = edit(i); i.dispatchEvent(new Event('input', { bubbles: true })); i.focus()
 }
 const common = {
   back: () => back(),
@@ -554,6 +602,10 @@ const common = {
   bills: () => scheduleList('bill'),
   bill: id => askSchedule(id),
   net: () => netPage(),
+  op: (v, b) => editAmount(b, i => i.value + v),
+  k: (_, b) => editAmount(b, i => /\d$/.test(i.value) ? `${i.value}000` : i.value),
+  // Bàn phím số trên điện thoại không có dấu trừ, nên đổi dấu bằng nút.
+  neg: (_, b) => editAmount(b, i => { const n = -readMoney(i); return n ? num(n) : '' }),
   redraw: async () => { await sync(); await Promise.all([drawTab(), ...stack.map(paint)]) },
 }
 
@@ -743,6 +795,8 @@ tabs.home = {
 
 // ---------- Tab: Sổ giao dịch ----------
 const FUTURE = 1
+/** Số kỳ xem được, kể cả kỳ hiện tại. */
+const bookSpan = () => ui.mode === 'year' ? 6 : 18
 tabs.book = {
   async load() {
     const r = this.r = ui.off === FUTURE ? { from: plus(today(), 1), to: '2199-12-31', label: 'Tương lai' } : range(ui.mode, ui.off)
@@ -752,7 +806,7 @@ tabs.book = {
   },
   body() {
     const w = wal(ui.wallet), u = w?.unit, { rows, rep, r } = this, f = rep.flows
-    const offs = [...Array(ui.mode === 'year' ? 6 : 18).keys()].map(i => -i).reverse()
+    const offs = [...Array(bookSpan()).keys()].map(i => -i).reverse()
     const month = ui.mode === 'month' && ui.off !== FUTURE
     const ahead = ui.off === FUTURE ? S.schedules.filter(s => s.next_date && (!ui.wallet || s.wallet_id === ui.wallet)) : []
     return h`<div class="head"><div class="top"><span class="ic"></span><div class="mid">${w?.locked > 0 ? h`<p class="mute">Dùng được</p><p class="big ${w.balance < w.locked ? 'red' : ''}">${money(w.balance - w.locked, u)}</p><p class="mute">Số dư ${money(w.balance, u)}</p>` : h`<p class="mute">Số dư</p><p class="big">${money(w ? w.balance : total(), u)}</p>`}</div><button class="ic" data-a="more" aria-label="Thêm lựa chọn">${icon('ellipsis-vertical')}</button></div>
@@ -787,6 +841,14 @@ tabs.book = {
   },
   on: {
     off: o => { ui.off = Number(o); return drawTab() },
+    /** Vuốt ngang: `way` là 1 để sang kỳ sau, -1 để về kỳ trước. */
+    async swipe(way) {
+      const to = ui.off + way
+      if (to > FUTURE || to <= -bookSpan()) return
+      ui.off = to
+      await drawTab()
+      if (!matchMedia('(prefers-reduced-motion:reduce)').matches) $('#tab').animate([{ transform: `translateX(${way * 32}px)`, opacity: .5 }, {}], { duration: 180, easing: 'ease-out' })
+    },
     cal: () => { ui.cal = !ui.cal; return drawTab() },
     jump: d => { const el = document.getElementById(`d${d}`); el ? el.scrollIntoView({ block: 'center', behavior: 'smooth' }) : openForm({ date: d }) },
     wallet: () => pickWallet(id => { ui.wallet = id; return drawTab() }, true),
@@ -955,9 +1017,6 @@ function openDate(box) {
   box.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
 }
 const checkField = (name, label, on, note = '') => h`<div class="f"><label for="${name}">${label}${note && h`<small>${note}</small>`}</label><input type="checkbox" name="${name}" id="${name}" ${on ? 'checked' : ''}></div>`
-const kField = (m, set) => (name, b) => { const i = $(`[name=${name}]`, b.closest('.f')), n = digits(`${i.value}000`, i.dataset.money === 'neg'); i.value = n ? num(n) : ''; set(n, name); i.focus() }
-/** Bàn phím số trên điện thoại không có dấu trừ, nên đổi dấu bằng nút. */
-const negField = set => (name, b) => { const i = $(`[name=${name}]`, b.closest('.f')), n = -readMoney(i); i.value = n ? num(n) : ''; set(n, name); i.focus() }
 
 /** Khung biểu mẫu: `m` là dữ liệu đang sửa, vẽ lại vẫn giữ giá trị đã gõ. */
 function form(m, page) {
@@ -968,7 +1027,13 @@ function form(m, page) {
     ...Object.fromEntries(['exclude', 'include_total', 'archived', 'repeats', 'finished'].map(k => [k, i => { m[k] = i.checked }])),
     ...Object.fromEntries(['every', 'max_count', 'due_day'].map(k => [k, i => { m[k] = Math.max(0, Math.floor(Number(i.value) || 0)) }])),
     ...Object.fromEntries(['period', 'freq', 'kind'].map(k => [k, i => { m[k] = i.value; again() }])), ...page.input }
-  page.on = { k: kField(m, (n, name) => { m[name] = n; page.live?.(name) }), neg: negField((n, name) => { m[name] = n; page.live?.(name) }), tael: () => { ui.tael = !ui.tael; return again() }, ...page.on }
+  page.on = { tael: () => { ui.tael = !ui.tael; return again() }, ...page.on }
+  const { save } = page.on
+  if (save) page.on.save = (...a) => {
+    const bad = [...page.el.querySelectorAll('[data-money]')].map(i => calculate(i).error).find(Boolean)
+    if (bad) throw Error(bad)
+    return save.apply(page.on, a)
+  }
   return open(page)
 }
 /** Đổi ví trong biểu mẫu: giữ con số người dùng đã gõ dù hai ví khác loại tiền. */
@@ -2010,9 +2075,9 @@ function searchPage() {
     after(el) { if (!this.seen) $('#q', el).focus(); this.seen = true },
     input: {
       q: i => { q = i.value; update() }, fw: i => { wallet = Number(i.value); update() }, fk: i => { kind = i.value; update() },
-      min: i => { min = digits(i.value); update() }, max: i => { max = digits(i.value); update() },
+      min: i => { min = readMoney(i); update() }, max: i => { max = readMoney(i); update() },
     },
-    on: { more: () => { more = !more; return paint(page) }, k: (name, b) => kField(null, (n, k) => { k === 'min' ? min = n : max = n; update() })(name, b) },
+    on: { more: () => { more = !more; return paint(page) } },
   }
   return open(page)
 }
@@ -2094,9 +2159,8 @@ async function wipeAll(key) {
 const hello = {
   m: { name: 'Tiền mặt', opening: 0 },
   body() { return h`<div class="hello"><img src="/logo.svg" alt=""><h1>Ghi lại từng khoản, biết tiền đi đâu</h1><p class="mute">Bắt đầu bằng chiếc ví bạn dùng nhiều nhất. Thêm ví khác lúc nào cũng được.</p><div class="card">${textField('wallet', 'name', 'Tên ví', this.m.name)}${amountField(this.m.opening, 'Đang có bao nhiêu', { name: 'opening' })}</div><button class="btn" data-a="start">Bắt đầu</button><button class="btn soft" data-a="demo">Xem thử với dữ liệu mẫu</button></div>` },
-  input: { name: i => { hello.m.name = i.value }, opening: i => { hello.m.opening = digits(i.value) } },
+  input: { name: i => { hello.m.name = i.value }, opening: i => { hello.m.opening = readMoney(i) } },
   on: {
-    k: (n, b) => kField(null, v => { hello.m.opening = v })(n, b),
     start: () => commit('/api/wallets', 'POST', { ...hello.m, icon: 'wallet', color: COLORS[0] }, '', 0),
     async demo(_, b) {
       if (busy) return
@@ -2165,6 +2229,7 @@ async function drawTab() {
   } catch (e) { if (turn !== drawTab.turn) return; console.warn(e); bad = true; html = broken(e) }
   const y = shown === page ? el.scrollTop : 0
   shown = page
+  el.classList.toggle('swipes', !!page.on?.swipe)
   el.innerHTML = html
   el.scrollTop = y
   if (!bad) page.after?.(el)
@@ -2191,6 +2256,20 @@ $('#nav').addEventListener('click', e => { const b = e.target.closest('button');
 let wasPc = pc()
 addEventListener('resize', () => { if (wasPc !== pc()) { wasPc = pc(); if (shown) guard(drawTab) } })
 bind($('#tab'), { get on() { return shown?.on }, get input() { return shown?.input } })
+// Vuốt ngang trong tab. Chừa mép màn hình cho thao tác vuốt lùi của Android, chừa hàng tự cuộn ngang;
+// đang cuộn dọc thì trình duyệt báo `touchcancel`, nên không tính là vuốt.
+let swipe = null
+$('#tab').addEventListener('touchstart', e => {
+  const { clientX: x, clientY: y } = e.touches[0], edge = innerWidth * .07
+  swipe = e.touches.length === 1 && shown?.on?.swipe && x > edge && x < innerWidth - edge && !e.target.closest('.tabs') ? { x, y } : null
+}, { passive: true })
+$('#tab').addEventListener('touchcancel', () => { swipe = null })
+$('#tab').addEventListener('touchend', e => {
+  if (!swipe) return
+  const dx = e.changedTouches[0].clientX - swipe.x, dy = e.changedTouches[0].clientY - swipe.y
+  swipe = null
+  if (Math.abs(dx) > Math.min(innerWidth * .15, 120) && Math.abs(dx) > 2 * Math.abs(dy)) guard(() => shown.on.swipe(dx < 0 ? 1 : -1))
+})
 // Sang ngày mới khi app vẫn mở: ghi giao dịch định kỳ và tính lại số dư. Quay lại app thì lấy phần mới của người kia.
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) return

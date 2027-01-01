@@ -135,8 +135,10 @@ docker compose logs --tail 8 notifier
 - **Dự toán năm:** Tài khoản → Dự toán năm. Mỗi tháng là một ô, bấm **Thêm** để ghi khoản lớn của tháng đó (lương, thưởng, đóng bảo hiểm…). Chọn **Một lần**, hoặc **Lặp lại hằng tháng** trong số tháng tự chọn. Bấm vào một khoản lặp lại để sửa riêng tháng đó hay sửa cả đợt. Dự toán không đổi sổ thật.
 - **Sổ nợ:** Tài khoản → Sổ nợ → dấu +. Nút **Danh bạ** chỉ có trên Chrome Android; máy tính thì gõ tay. Cùng số điện thoại được gộp thành một người. Khoản thường cũng có nút này: Thêm giao dịch → Thêm chi tiết → **Với ai**, app chỉ lấy tên.
 
-## 9. Xem báo cáo
+## 9. Xem sổ, tính tiền, xem báo cáo
 
+- Ở tab Sổ giao dịch, vuốt sang trái để xem kỳ sau, sang phải để xem kỳ trước, theo đúng tuần, tháng, quý hay năm đang chọn.
+- Bấm vào ô số tiền thì có hàng phím **+ − × ÷ =** ngay dưới. Nhân chia tính trước, cộng trừ sau. Không cần bấm **=**: bấm Lưu là app lấy luôn kết quả.
 - Tổng quan → **Xem báo cáo**: thanh màu là kỳ đang xem, vạch đứng là trung bình 3 kỳ trước (theo năm thì so với năm trước). Kỳ chưa hết thì chỉ so với cùng số ngày đầu của các kỳ trước.
 - Bấm vào một nhóm để xem nhóm đó qua các tháng; bấm vào một tháng để xem tiền tháng đó đi vào đâu.
 

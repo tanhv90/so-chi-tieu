@@ -10,6 +10,7 @@ button{background:none;border:0;padding:0;cursor:pointer;text-align:start}
 h1,h2,h3,p{margin:0}
 #app{position:relative;height:100%;max-width:480px;margin:auto;background:var(--bg);overflow:hidden;display:flex;flex-direction:column}
 #tab{flex:1;overflow-y:auto;overscroll-behavior-y:contain;padding-bottom:28px}
+#tab.swipes{touch-action:pan-y pinch-zoom}
 svg.i{width:1.25em;height:1.25em;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-.25em}
 .dot{width:38px;height:38px;border-radius:50%;display:grid;place-items:center;color:#fff;flex:none;font-size:16px}
 .dot img{width:100%;height:100%;border-radius:50%;object-fit:cover;background:#fff}
@@ -132,6 +133,13 @@ svg.i{width:1.25em;height:1.25em;flex:none;fill:none;stroke:currentColor;stroke-
 .f.amt input{font-size:30px;font-weight:700;height:48px;color:var(--c,var(--ink))}
 .f.amt .link{border:1px solid var(--line);border-radius:8px;padding:0 10px}
 .f small.hint{min-height:18px}
+.f.amt{flex-wrap:wrap}
+.f.amt label{flex:1 0 0}
+.f.amt input.sums{font-size:20px}
+.f small[data-sum]::after{content:" " attr(data-sum);color:var(--ink);font-weight:700}
+.ops{flex:1 0 100%;display:grid;grid-template-columns:repeat(5,1fr);gap:6px;padding-bottom:6px;margin-top:-6px}
+.ops button{height:44px;border-radius:10px;background:var(--bg);text-align:center;font-size:22px;font-weight:600;touch-action:manipulation}
+.ops button:last-child{background:var(--soft);color:var(--green-ink)}
 .f input.amt:not([type=checkbox]){font-size:19px;font-weight:600;height:40px;color:var(--c)}
 .f .box{border:1px solid var(--line);border-radius:8px;padding:0 10px;min-width:42px;min-height:40px;margin-inline-start:-6px;text-align:center}
 .f span.box{border-color:transparent}
