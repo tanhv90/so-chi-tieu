@@ -455,6 +455,7 @@ const noticeOn = {
 // ---------- Khung trang ----------
 /** Bố cục rộng cho máy tính và máy tính bảng, bật ở index.html. */
 const pc = () => document.documentElement.classList.contains('pc')
+const calm = () => matchMedia('(prefers-reduced-motion:reduce)').matches
 let toastTimer
 function toast(msg, bad = false) {
   const t = $('#toast'); t.textContent = msg; t.classList.add('on'); t.classList.toggle('bad', bad)
@@ -848,7 +849,8 @@ tabs.book = {
     const r = this.r = ui.off === FUTURE ? { from: plus(today(), 1), to: '2199-12-31', label: 'Tương lai' } : range(ui.mode, ui.off)
     // Số dư đầu, số dư cuối phải cộng cả sổ mới ra, nên chỉ hỏi khi Cài đặt bảo hiện.
     const plain = pref('overview') !== 'balance' && pref('daily') !== '1'
-    ;[this.rows, this.rep] = await Promise.all([list(r.from, r.to, ui.wallet), report(r.from, r.to, ui.wallet, plain)])
+    const [rows, rep] = await Promise.all([list(r.from, r.to, ui.wallet), report(r.from, r.to, ui.wallet, plain), this.leaving])
+    Object.assign(this, { rows, rep })
   },
   body() {
     const w = wal(ui.wallet), u = w?.unit, { rows, rep, r } = this, f = rep.flows
@@ -862,7 +864,7 @@ tabs.book = {
       <div class="split"><div><div class="sum">${pref('overview') === 'balance' ? h`<div><span class="mute">Số dư đầu</span><span>${money(rep.opening, u)}</span></div><div><span class="mute">Số dư cuối</span><span>${money(rep.ending, u)}</span></div>` : h`<div><span class="mute">Tiền vào</span><span class="blue">${money(f.inflow, u)}</span></div><div><span class="mute">Tiền ra</span><span class="red">${money(f.outflow, u)}</span></div>`}
         <div class="net">${signed(f.inflow - f.outflow, u)}</div>
         <div class="acts">${ui.off !== FUTURE && h`<button class="link" data-a="report">Xem báo cáo kỳ này</button>`}${month && !pc() && h`<button class="link" data-a="cal">${ui.cal ? 'Ẩn lịch' : 'Hiện lịch'}</button>`}</div></div>
-      ${month && (ui.cal || pc()) && this.calendar()}</div><div>
+      ${month && (ui.cal || pc()) && this.calendar()}</div><div class="txs">
       ${ahead.length > 0 && h`<div class="cap"><h2>Dự kiến từ lịch định kỳ và hoá đơn</h2></div><div class="card">${ahead.map(s => { const c = cat(s.category_id); return h`<button class="row ghosted" data-a="sched" data-v="${s.id}">${dot(c)}<span class="m"><p>${c.name}</p><p class="mute">${nice(s.next_date)}${s.note && ` · ${s.note}`}</p></span><span class="e ${tone(c.flow)}">${money(s.amount, unitOf(s.wallet_id))}</span></button>` })}</div>`}
       ${rows.length === 0 ? !ahead.length && empty('notebook-text', `Chưa có giao dịch nào trong ${r.label.toLowerCase()}`) : ui.byCat ? this.groups() : byDay(rows, rep.fx ? null : rep.ending, u)}</div></div>`
   },
@@ -880,21 +882,33 @@ tabs.book = {
       return h`<button data-a="jump" data-v="${d}" class="${d === today() ? 'now' : ''}" aria-label="${nice(d)}"><em>${i + 1}</em>${!S.hide && s && [s[0] > 0 && h`<span class="blue" style="padding:0">${short(s[0], u)}</span>`, s[1] > 0 && h`<span class="red" style="padding:0">${short(s[1], u)}</span>`]}</button>`
     })}</div>`
   },
-  after(el) {
+  patch: true,
+  after(el, patched) {
     keepBookView()
     const b = $('.tabs [aria-pressed=true]', el), box = $('.tabs', el)
-    if (b) box.scrollLeft = b.offsetLeft - (box.clientWidth - b.offsetWidth) / 2
+    if (b) box.scrollTo({ left: b.offsetLeft - (box.clientWidth - b.offsetWidth) / 2, behavior: patched && !calm() ? 'smooth' : 'instant' })
+  },
+  /** Sang kỳ khác: chỉ danh sách giao dịch trượt đi rồi trượt vào, các phần khác đứng yên và đổi số tại chỗ. */
+  async slide(to) {
+    const way = Math.sign(to - ui.off)
+    if (!way || calm()) { ui.off = to; return drawTab() }
+    ui.off = to
+    const gone = $('#tab .txs')?.animate({ transform: `translateX(${-way * 50}%)`, opacity: 0 }, { duration: 110, easing: 'ease-in', fill: 'forwards' })
+    this.leaving = gone?.finished.catch(() => {})
+    await drawTab()
+    if (ui.off !== to) return // vuốt tiếp rồi, để lượt sau lo
+    const txs = $('#tab .txs')
+    txs?.getAnimations().forEach(x => x.cancel())
+    txs?.animate([{ transform: `translateX(${way * 25}%)`, opacity: 0 }, {}], { duration: 190, easing: 'cubic-bezier(.2,.8,.3,1)' })
+  },
+  /** Vuốt ngang: `way` là 1 để sang kỳ sau, -1 để về kỳ trước. */
+  swipe: {
+    part: '.txs',
+    can: way => ui.off + way <= FUTURE && ui.off + way > -bookSpan(),
+    go: way => tabs.book.slide(ui.off + way),
   },
   on: {
-    off: o => { ui.off = Number(o); return drawTab() },
-    /** Vuốt ngang: `way` là 1 để sang kỳ sau, -1 để về kỳ trước. */
-    async swipe(way) {
-      const to = ui.off + way
-      if (to > FUTURE || to <= -bookSpan()) return
-      ui.off = to
-      await drawTab()
-      if (!matchMedia('(prefers-reduced-motion:reduce)').matches) $('#tab').animate([{ transform: `translateX(${way * 32}px)`, opacity: .5 }, {}], { duration: 180, easing: 'ease-out' })
-    },
+    off: o => tabs.book.slide(Number(o)),
     cal: () => { ui.cal = !ui.cal; return drawTab() },
     jump: d => { const el = document.getElementById(`d${d}`); el ? el.scrollIntoView({ block: 'center', behavior: 'smooth' }) : openForm({ date: d }) },
     wallet: () => pickWallet(id => { ui.wallet = id; return drawTab() }, true),
@@ -2263,6 +2277,16 @@ const snap = () => { clearTimeout(snapTimer); snapTimer = setTimeout(() => {
   if (ui.tab !== 'home' || shown !== tabs.home || $('#tab [data-a=redraw]')) return
   try { localStorage.snapshot = JSON.stringify([$('#tab').innerHTML, $('#nav').innerHTML]) } catch { localStorage.removeItem('snapshot') }
 }, 500) }
+/** Sửa `a` cho giống `b` mà chỉ đụng vào chỗ khác nhau, để phần không đổi khỏi nháy và hàng đang cuộn khỏi nhảy. */
+function patch(a, b) {
+  if (a.isEqualNode(b)) return
+  if (a.nodeName !== b.nodeName || a.childNodes.length !== b.childNodes.length) return a.replaceWith(b)
+  if (a.nodeType !== 1) { a.data = b.data; return }
+  for (const { name } of [...a.attributes]) if (!b.hasAttribute(name)) a.removeAttribute(name)
+  for (const { name, value } of b.attributes) if (a.getAttribute(name) !== value) a.setAttribute(name, value)
+  const next = [...b.childNodes]
+  ;[...a.childNodes].forEach((x, i) => patch(x, next[i]))
+}
 async function drawTab() {
   const first = !S.wallets.length, page = first ? hello : tabs[ui.tab], el = $('#tab')
   const turn = drawTab.turn = (drawTab.turn || 0) + 1
@@ -2274,18 +2298,23 @@ async function drawTab() {
     if (turn !== drawTab.turn) return
     html = page.body()
   } catch (e) { if (turn !== drawTab.turn) return; console.warn(e); bad = true; html = broken(e) }
-  const y = shown === page ? el.scrollTop : 0
+  const y = shown === page ? el.scrollTop : 0, patched = shown === page && !!page.patch && !bad
   shown = page
   if (keypad && el.contains(keypad.input)) closePad()
-  el.classList.toggle('swipes', !!page.on?.swipe)
-  el.innerHTML = html
+  el.classList.toggle('swipes', !!page.swipe)
+  if (patched) {
+    const next = el.cloneNode(false)
+    next.innerHTML = html
+    patch(el, next)
+  } else el.innerHTML = html
   el.scrollTop = y
-  if (!bad) page.after?.(el)
+  if (!bad) page.after?.(el, patched)
   $('#nav').hidden = first
   $('#nav').inert = false
   drawNet()
   $('#nav').style.display = first ? 'none' : ''
-  $('#nav').innerHTML = h`<div class="brand"><img src="/logo.svg" alt="">Sổ chi tiêu</div>${NAV.map(([k, ic, label]) => k ? h`<button data-v="${k}" ${k === ui.tab ? 'aria-current=page' : ''}>${icon(ic)}${label}</button>` : h`<button class="add" data-v="" aria-label="${label}"><span>${icon(S.set.travel ? 'plane' : ic)}</span><em>${label}</em></button>`)}`
+  const nav = h`<div class="brand"><img src="/logo.svg" alt="">Sổ chi tiêu</div>${NAV.map(([k, ic, label]) => k ? h`<button data-v="${k}" ${k === ui.tab ? 'aria-current=page' : ''}>${icon(ic)}${label}</button>` : h`<button class="add" data-v="" aria-label="${label}"><span>${icon(S.set.travel ? 'plane' : ic)}</span><em>${label}</em></button>`)}`
+  if (drawTab.nav !== String(nav) || !$('#nav').childElementCount) $('#nav').innerHTML = drawTab.nav = String(nav)
   drawMic()
   if (!first && !bad) snap()
 }
@@ -2308,15 +2337,35 @@ bind($('#tab'), { get on() { return shown?.on }, get input() { return shown?.inp
 // đang cuộn dọc thì trình duyệt báo `touchcancel`, nên không tính là vuốt.
 let swipe = null
 $('#tab').addEventListener('touchstart', e => {
-  const { clientX: x, clientY: y } = e.touches[0], edge = innerWidth * .07
-  swipe = e.touches.length === 1 && shown?.on?.swipe && x > edge && x < innerWidth - edge && !e.target.closest('.tabs') ? { x, y } : null
+  swipeBack()
+  const { clientX: x, clientY: y } = e.touches[0], edge = innerWidth * .07, to = shown?.swipe
+  if (e.touches.length === 1 && to && x > edge && x < innerWidth - edge && !e.target.closest('.tabs')) swipe = { x, y, to, part: $(to.part, $('#tab')), on: false }
 }, { passive: true })
-$('#tab').addEventListener('touchcancel', () => { swipe = null })
+$('#tab').addEventListener('touchmove', e => {
+  if (!swipe) return
+  const dx = e.touches[0].clientX - swipe.x, dy = e.touches[0].clientY - swipe.y
+  if (!swipe.on) {
+    if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) swipe = null
+    else swipe.on = Math.abs(dx) > 12 && Math.abs(dx) > 1.5 * Math.abs(dy)
+  }
+  // Hết kỳ để xem thì chỉ nhích một chút, cho biết đã tới cuối.
+  if (swipe?.on && swipe.part) swipe.part.style.transform = `translateX(${swipe.to.can(dx < 0 ? 1 : -1) ? dx : dx / 5}px)`
+}, { passive: true })
+/** Bỏ dở lượt vuốt: danh sách trượt về chỗ cũ. */
+function swipeBack() {
+  const part = swipe?.part, at = part?.style.transform
+  swipe = null
+  if (!at) return
+  part.style.transform = ''
+  if (!calm()) part.animate([{ transform: at }, {}], { duration: 160, easing: 'ease-out' })
+}
+$('#tab').addEventListener('touchcancel', swipeBack)
 $('#tab').addEventListener('touchend', e => {
   if (!swipe) return
-  const dx = e.changedTouches[0].clientX - swipe.x, dy = e.changedTouches[0].clientY - swipe.y
+  const { to, on, x } = swipe, dx = e.changedTouches[0].clientX - x, way = dx < 0 ? 1 : -1
+  if (!on || Math.abs(dx) <= Math.min(innerWidth * .15, 120) || !to.can(way)) return swipeBack()
   swipe = null
-  if (Math.abs(dx) > Math.min(innerWidth * .15, 120) && Math.abs(dx) > 2 * Math.abs(dy)) guard(() => shown.on.swipe(dx < 0 ? 1 : -1))
+  guard(() => to.go(way))
 })
 // Sang ngày mới khi app vẫn mở: ghi giao dịch định kỳ và tính lại số dư. Quay lại app thì lấy phần mới của người kia.
 document.addEventListener('visibilitychange', () => {
