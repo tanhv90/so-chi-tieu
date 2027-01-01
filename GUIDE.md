@@ -138,7 +138,7 @@ docker compose logs --tail 8 notifier
 ## 9. Xem sổ, tính tiền, xem báo cáo
 
 - Ở tab Sổ giao dịch, vuốt sang trái để xem kỳ sau, sang phải để xem kỳ trước, theo đúng tuần, tháng, quý hay năm đang chọn.
-- Bấm vào ô số tiền thì có hàng phím **+ − × ÷ =** ngay dưới. Nhân chia tính trước, cộng trừ sau. Không cần bấm **=**: bấm Lưu là app lấy luôn kết quả.
+- Bấm vào ô số tiền thì bàn phím của app hiện ra, có sẵn **+ − × ÷**. Nhân chia tính trước, cộng trừ sau. Không cần bấm **=**: bấm Lưu là app lấy luôn kết quả.
 - Tổng quan → **Xem báo cáo**: thanh màu là kỳ đang xem, vạch đứng là trung bình 3 kỳ trước (theo năm thì so với năm trước). Kỳ chưa hết thì chỉ so với cùng số ngày đầu của các kỳ trước.
 - Bấm vào một nhóm để xem nhóm đó qua các tháng; bấm vào một tháng để xem tiền tháng đó đi vào đâu.
 

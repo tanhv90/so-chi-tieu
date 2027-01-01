@@ -488,7 +488,7 @@ const depth = () => history.state?.depth || 0
 const below = () => ui.tab === 'home' ? 0 : 1
 /** Đóng `n` trang trên cùng, chờ trình duyệt lùi lịch sử xong. Số bước lùi tính từ lịch sử thật, nên lỡ lệch một lần thì lần sau tự khớp lại. */
 const back = (n = 1) => new Promise(ok => {
-  closeDate()
+  closeDate(); closePad()
   const left = Math.max(0, stack.length - n), steps = depth() - left - below()
   const done = closing = () => { clearTimeout(timer); closing = null; while (stack.length > left) stack.pop().el.remove(); ok() }
   // Trình duyệt không báo đã lùi thì tự đóng, kẻo app đứng chờ mãi.
@@ -496,7 +496,7 @@ const back = (n = 1) => new Promise(ok => {
   if (steps > 0) history.go(-steps)
 })
 addEventListener('popstate', () => {
-  closeDate()
+  closeDate(); closePad()
   while (stack.length && stack.length + below() > depth()) stack.pop().el.remove()
   if (below() > depth()) { ui.tab = 'home'; guard(drawTab) }
   if ($('#sheet').open) $('#sheet').close()
@@ -527,6 +527,7 @@ async function paint(page) {
   }
   const y = body.scrollTop
   if (calendar && body.contains(calendar.box)) closeDate()
+  if (keypad && body.contains(keypad.input)) closePad()
   body.innerHTML = html
   body.scrollTop = y
   $('header h1', page.el).textContent = page.title
@@ -551,26 +552,28 @@ function bind(el, page) {
   el.addEventListener('input', e => {
     const t = e.target
     if (t.dataset.money != null) {
-      const equal = t.value.includes('='), { n, nums, ops, minus, error, u } = calculate(t)
+      // Ô được viết lại có dấu ngăn hàng nghìn, nên giữ con trỏ theo phần chữ nằm sau nó.
+      const tail = t.value.length - t.selectionEnd, equal = t.value.includes('='), { n, nums, ops, minus, error, u } = calculate(t)
       if (u !== 'VND') $('small.hint', t.parentNode).textContent = hint(n, u)
       if (ops.length) t.value = (minus ? '-' : '') + nums.map((x, k) => `${UNITS[u].dec ? x : num(digits(x))}${ops[k] ? ` ${ops[k]}` : ''}`).join(' ')
       else if (UNITS[u].dec) t.value = t.value.replace(/[^\d.,-]/g, '')
       else t.value = n ? num(n) : t.value.trim() === '-' && t.dataset.money === 'neg' ? '-' : t.value && /\d/.test(t.value) ? '0' : ''
       showSum(t, error || (nums.length > 1 ? `= ${plain(n, u)}` : ''), ops.length > 0)
+      const at = Math.max(0, t.value.length - tail)
+      if (document.activeElement === t) t.setSelectionRange(at, at)
       if (equal) settle(t)
+      keypad?.draw()
     }
     change(e)
   })
-  el.addEventListener('focusin', e => {
-    const f = e.target.dataset.money != null && e.target.closest('.f')
-    if (!f || $('.ops', f)) return
-    $('.ops', el)?.remove()
-    f.insertAdjacentHTML('beforeend', h`<div class="ops" role="group" aria-label="Phép tính">${[['+', 'Cộng'], ['−', 'Trừ'], ['×', 'Nhân'], ['÷', 'Chia'], ['=', 'Bằng']].map(([v, label]) => h`<button data-a="op" data-v="${v}" aria-label="${label}">${v}</button>`)}</div>`)
-  })
-  // Bấm nút trong ô tiền thì giữ nguyên bàn phím; rời hẳn ô thì phép tính gọn lại thành kết quả.
-  // Hàng phép tính vẫn để đó, vì cất đi là các ô dưới nhảy lên ngay dưới ngón tay đang bấm.
+  el.addEventListener('focusin', e => { if (e.target.dataset.money != null) openPad(e.target) })
+  // Bấm nút trong ô tiền thì vẫn ở trong ô; rời hẳn ô thì phép tính gọn lại thành kết quả.
   el.addEventListener('mousedown', e => { if (e.target.closest('.f.amt button')) e.preventDefault() })
-  el.addEventListener('focusout', e => { if (e.target.dataset.money != null && !e.target.closest('.f').contains(e.relatedTarget)) settle(e.target) })
+  el.addEventListener('focusout', e => {
+    if (e.target.dataset.money == null) return
+    if (!e.target.closest('.f').contains(e.relatedTarget)) settle(e.target)
+    keypad?.leave()
+  })
 }
 /** Kết quả tạm hiện cạnh nhãn của ô, để thấy trước khi bấm bằng. */
 function showSum(i, text, on) {
@@ -583,10 +586,56 @@ function settle(i) {
   if (!ops.length || error) return
   i.value = typed(n, u); showSum(i, '', false)
 }
-/** Nút trong ô tiền sửa chữ trong ô rồi báo `input`, đi chung một đường với gõ tay. */
-function editAmount(b, edit) {
-  const i = $('input', b.closest('.f'))
-  i.value = edit(i); i.dispatchEvent(new Event('input', { bubbles: true })); i.focus()
+/** Sửa chữ trong ô tiền rồi báo `input`, đi chung một đường với gõ bằng bàn phím thật. */
+function typeIn(i, text, from = 0, to = i.value.length) {
+  i.focus()
+  i.setRangeText(text, from, to, 'end'); i.dispatchEvent(new Event('input', { bubbles: true }))
+}
+
+/** Bàn phím số tiền của app, thay bàn phím của máy vì ở đó không thêm được phép tính. Mỗi lúc chỉ một, nằm trên nút Lưu. */
+let keypad = null
+const closePad = () => keypad?.close()
+function openPad(input) {
+  if (keypad?.input === input) return keypad.stay()
+  closePad()
+  const el = document.createElement('div'), page = input.closest('.page')
+  const key = (v, label = v, cls = '') => h`<button tabindex="-1" data-p="${v}" class="${cls}" aria-label="${label}">${v === 'del' ? icon('delete') : v}</button>`
+  el.className = 'keypad'
+  el.setAttribute('role', 'group'); el.setAttribute('aria-label', 'Bàn phím số tiền')
+  el.innerHTML = h`${key('C', 'Xoá hết', 'op')}${key('÷', 'Chia', 'op')}${key('×', 'Nhân', 'op')}${key('del', 'Xoá một số', 'op')}
+    ${key('7')}${key('8')}${key('9')}${key('−', 'Trừ', 'op')}${key('4')}${key('5')}${key('6')}${key('+', 'Cộng', 'op')}
+    ${key('1')}${key('2')}${key('3')}<button tabindex="-1" data-p="done" class="done"></button>${key('0')}${key('000', 'Ba số không')}${UNITS[input.dataset.unit || 'VND'].dec ? key(',', 'Dấu phẩy') : key('00', 'Hai số không')}`
+  const press = k => {
+    const { value: v, selectionStart: a, selectionEnd: b } = input
+    if (k === 'C') return typeIn(input, '')
+    if (k === 'done') return calculate(input).ops.length ? finish() : input.blur()
+    // Dấu ngăn hàng nghìn và khoảng trắng do app tự thêm, nên xoá thì xoá luôn tới con số hay phép tính đứng trước.
+    if (k === 'del') return typeIn(input, '', a < b ? a : v.slice(0, a).search(input.dataset.unit ? /[\d.,+−×÷-][^\d.,+−×÷-]*$/ : /[\d+−×÷-][^\d+−×÷-]*$/), b)
+    if (/^0+$/.test(k) && k.length > 1 && !/\d$/.test(v.slice(0, a))) return
+    typeIn(input, k, a, b)
+  }
+  const finish = () => { const { error } = calculate(input); error ? toast(error, true) : settle(input); keypad.draw() }
+  // Nhận ngay lúc chạm để gõ nhanh bằng hai ngón không sót số. Riêng phím đóng chờ nhấc tay, kẻo lần bấm rơi vào thứ nằm bên dưới.
+  let touched = false
+  el.addEventListener('pointerdown', e => { const k = e.target.closest('button')?.dataset.p; touched = !!k && k !== 'done' && !e.button; if (touched) press(k) })
+  el.addEventListener('click', e => { const k = e.target.closest('button')?.dataset.p; if (k && !touched) press(k); touched = false })
+  el.addEventListener('mousedown', e => e.preventDefault())
+  // Nút lùi của Android cất bàn phím trước, không đóng cả biểu mẫu đang nhập dở.
+  const watcher = !pc() && 'CloseWatcher' in window ? new CloseWatcher() : null
+  let timer
+  keypad = {
+    input,
+    draw() { const on = calculate(input).ops.length > 0, b = $('.done', el); b.textContent = on ? '=' : 'Xong'; b.setAttribute('aria-label', on ? 'Bằng' : 'Cất bàn phím') },
+    stay() { clearTimeout(timer) },
+    // Chờ lần bấm đang dở xong hẳn rồi mới cất, kẻo nội dung xê dịch ngay dưới ngón tay.
+    leave() { clearTimeout(timer); timer = setTimeout(() => { if (document.activeElement !== input) this.close() }, 150) },
+    close() { clearTimeout(timer); keypad = null; watcher?.destroy(); el.remove() },
+  }
+  const mine = keypad
+  if (watcher) watcher.onclose = () => { if (keypad === mine) { closePad(); input.blur() } }
+  keypad.draw()
+  $(page ? '.body' : '#tab', page || document).after(el)
+  input.closest('.f').scrollIntoView({ block: 'nearest' })
 }
 const common = {
   back: () => back(),
@@ -602,10 +651,7 @@ const common = {
   bills: () => scheduleList('bill'),
   bill: id => askSchedule(id),
   net: () => netPage(),
-  op: (v, b) => editAmount(b, i => i.value + v),
-  k: (_, b) => editAmount(b, i => /\d$/.test(i.value) ? `${i.value}000` : i.value),
-  // Bàn phím số trên điện thoại không có dấu trừ, nên đổi dấu bằng nút.
-  neg: (_, b) => editAmount(b, i => { const n = -readMoney(i); return n ? num(n) : '' }),
+  neg: (_, b) => { const i = $('input', b.closest('.f')), n = -readMoney(i); typeIn(i, n ? typed(n, i.dataset.unit || 'VND') : '') },
   redraw: async () => { await sync(); await Promise.all([drawTab(), ...stack.map(paint)]) },
 }
 
@@ -942,8 +988,9 @@ tabs.me = {
 }
 
 // ---------- Thêm / sửa giao dịch ----------
-const amountField = (n, label = 'Số tiền', opt = {}) => opt.unit && opt.unit !== 'VND' ? foreignField(n, label, opt) : h`<div class="f amt" style="--c:${opt.color || 'var(--ink)'}"><label><small>${label}</small><input name="${opt.name || 'amount'}" id="${opt.name || 'amount'}" type="text" inputmode="numeric" autocomplete="off" placeholder="0" data-money="${opt.neg ? 'neg' : ''}" value="${n ? num(n) : ''}"></label>${opt.neg && h`<button class="link" data-a="neg" data-v="${opt.name || 'amount'}" aria-label="Đổi giữa số dương và số âm">±</button>`}<button class="link" data-a="k" data-v="${opt.name || 'amount'}" aria-label="Thêm ba số không">000</button><b class="mute">₫</b></div>`
-const foreignField = (n, label, { unit: u, name = 'amount', neg, color = 'var(--ink)' }) => h`<div class="f amt" style="--c:${color}"><label><small>${label}</small><input name="${name}" id="${name}" type="text" inputmode="${neg ? 'text' : UNITS[u].dec ? 'decimal' : 'numeric'}" autocomplete="off" placeholder="0" data-unit="${u}" data-money="${neg ? 'neg' : ''}" value="${typed(n, u)}"><small class="hint">${hint(n, u)}</small></label>${isGold(u) ? h`<button class="link" data-a="tael" aria-label="Đổi giữa chỉ và lượng">${ui.tael ? 'lượng' : 'chỉ'}</button>` : h`<b class="mute">${u}</b>`}</div>`
+const signBtn = h`<button class="link" data-a="neg" aria-label="Đổi giữa số dương và số âm">±</button>`
+const amountField = (n, label = 'Số tiền', opt = {}) => opt.unit && opt.unit !== 'VND' ? foreignField(n, label, opt) : h`<div class="f amt" style="--c:${opt.color || 'var(--ink)'}"><label><small>${label}</small><input name="${opt.name || 'amount'}" id="${opt.name || 'amount'}" type="text" inputmode="none" autocomplete="off" placeholder="0" data-money="${opt.neg ? 'neg' : ''}" value="${n ? num(n) : ''}"></label>${opt.neg && signBtn}<b class="mute">₫</b></div>`
+const foreignField = (n, label, { unit: u, name = 'amount', neg, color = 'var(--ink)' }) => h`<div class="f amt" style="--c:${color}"><label><small>${label}</small><input name="${name}" id="${name}" type="text" inputmode="none" autocomplete="off" placeholder="0" data-unit="${u}" data-money="${neg ? 'neg' : ''}" value="${typed(n, u)}"><small class="hint">${hint(n, u)}</small></label>${neg && signBtn}${isGold(u) ? h`<button class="link" data-a="tael" aria-label="Đổi giữa chỉ và lượng">${ui.tael ? 'lượng' : 'chỉ'}</button>` : h`<b class="mute">${u}</b>`}</div>`
 const pickField = (a, ic, label, value, none = '') => h`<button class="f" data-a="${a}">${ic instanceof Raw ? ic : icon(ic)}<span class="m"><small>${label}</small>${value ? value : h`<span class="none">${none}</span>`}</span>${icon('chevron-right')}</button>`
 const textField = (ic, name, label, value, type = 'text', extra = '') => h`<div class="f">${icon(ic)}<label><small>${label}</small><input name="${name}" id="${name}" type="${type}" value="${value}" autocomplete="off" ${extra}></label></div>`
 /** Ô ngày (`2026-12-31`) hay ô tháng (`2026-12`). Giá trị nằm ở ô ẩn, đổi thì ô ẩn báo `input` như mọi ô khác.
@@ -1027,7 +1074,7 @@ function form(m, page) {
     ...Object.fromEntries(['exclude', 'include_total', 'archived', 'repeats', 'finished'].map(k => [k, i => { m[k] = i.checked }])),
     ...Object.fromEntries(['every', 'max_count', 'due_day'].map(k => [k, i => { m[k] = Math.max(0, Math.floor(Number(i.value) || 0)) }])),
     ...Object.fromEntries(['period', 'freq', 'kind'].map(k => [k, i => { m[k] = i.value; again() }])), ...page.input }
-  page.on = { tael: () => { ui.tael = !ui.tael; return again() }, ...page.on }
+  page.on = { tael: async (_, b) => { const { name } = $('input', b.closest('.f')); ui.tael = !ui.tael; await again(); $(`[name=${name}]`, page.el).focus() }, ...page.on }
   const { save } = page.on
   if (save) page.on.save = (...a) => {
     const bad = [...page.el.querySelectorAll('[data-money]')].map(i => calculate(i).error).find(Boolean)
@@ -2229,6 +2276,7 @@ async function drawTab() {
   } catch (e) { if (turn !== drawTab.turn) return; console.warn(e); bad = true; html = broken(e) }
   const y = shown === page ? el.scrollTop : 0
   shown = page
+  if (keypad && el.contains(keypad.input)) closePad()
   el.classList.toggle('swipes', !!page.on?.swipe)
   el.innerHTML = html
   el.scrollTop = y
