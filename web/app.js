@@ -389,14 +389,17 @@ const update = async () => { await (await navigator.serviceWorker.getRegistratio
 
 /** Việc đang làm lúc mở app, để câu báo mở lâu nói được đang dừng ở đâu. */
 const step = s => { window.bootStep = s }
-/** Mở bằng bản sổ đã có trong máy. Trả về false nếu máy này chưa có. */
+/** Mở bằng bản sổ đã có trong máy. Trả về false nếu máy này chưa có, null nếu có mà lúc này chưa đọc được. */
 async function openKept() {
   if (!canKeep) return false
+  // Trong lúc đang mở, `exchange` có thể đã tải xong bản mới hơn, hoặc vừa có khoản ghi thẳng vào máy chủ: khi đó bỏ bản này.
+  const opening = !local.on, late = () => opening && (local.on || turning || direct > 0), giveWay = async () => { ready = null; await turning; return local.on }
   try {
     const { base, image, meta, queue } = await Store.load()
     if (!base || !image || !meta) return false
     step('nạp phần tính toán')
     const { schema } = await core()
+    if (late()) return giveWay()
     // App vừa được cập nhật: nâng bản sổ trong máy lên bằng cách áp lại hàng chờ, kể cả khi đang mất mạng.
     local.meta = meta
     const rebuild = async () => (await run(base, { mode: 'merge', ops: queue })).image
@@ -407,10 +410,28 @@ async function openKept() {
       await Store.lock('ledger', () => Store.save({ image: now }))
       return null
     })
+    if (late()) return giveWay()
     Object.assign(local, { image: now, mark: now === image ? markOf(meta) : '', queue, on: true })
     return true
-  } catch (e) { console.error(e); return false }
+  } catch (e) { console.error(e); return null }
 }
+/** Máy có sổ mà lúc mở chưa đọc được (thường do cửa sổ cũ còn giữ kho) thì thử lại tới khi được. Không có bước này, app phải hỏi
+ *  máy chủ cho từng lần bấm, và mạng chập chờn một chút là bấm gì cũng như không. Lời hứa chỉ xong khi đã mở được. */
+let reviving = false
+const revive = () => new Promise(ok => {
+  if (reviving) return
+  reviving = true
+  let n = 0
+  const again = async () => {
+    // Đã ghi thẳng vào máy chủ thì bản trong máy thiếu khoản đó, để `exchange` lo.
+    if (!local.on && !direct && n++ < 60) {
+      if (document.hidden || !await openKept()) return setTimeout(again, Math.min(1000 * n, 5000))
+    }
+    reviving = false
+    if (local.on) ok()
+  }
+  setTimeout(again, 500)
+})
 
 const oldest = () => local.queue.length ? Date.now() - local.queue[0].at : 0
 /** Dải trạng thái dưới cùng, chỉ hiện khi có việc đáng nói. */
@@ -847,9 +868,10 @@ const bookSpan = () => ui.mode === 'year' ? 6 : 18
 tabs.book = {
   async load() {
     const r = this.r = ui.off === FUTURE ? { from: plus(today(), 1), to: '2199-12-31', label: 'Tương lai' } : range(ui.mode, ui.off)
+    // Hiệu ứng trượt không chạy khi màn hình tắt, nên chỉ chờ nó một lúc ngắn.
     // Số dư đầu, số dư cuối phải cộng cả sổ mới ra, nên chỉ hỏi khi Cài đặt bảo hiện.
     const plain = pref('overview') !== 'balance' && pref('daily') !== '1'
-    const [rows, rep] = await Promise.all([list(r.from, r.to, ui.wallet), report(r.from, r.to, ui.wallet, plain), this.leaving])
+    const [rows, rep] = await Promise.all([list(r.from, r.to, ui.wallet), report(r.from, r.to, ui.wallet, plain), Promise.race([this.leaving, new Promise(ok => setTimeout(ok, 250))])])
     Object.assign(this, { rows, rep })
   },
   body() {
@@ -2293,11 +2315,13 @@ async function drawTab() {
   // Màn hình chào không có số liệu; vẽ lại khi vừa đồng bộ xong chỉ làm mất chữ đang gõ và lần bấm dở.
   if (first && shown === hello && $('.hello', el)) return drawNet()
   let html, bad
+  // Vừa bấm sang tab khác mà chưa có gì để hiện thì nói rõ, kẻo tưởng app bị đơ.
+  const slow = shown && shown !== page && setTimeout(() => { if (turn === drawTab.turn) toast(local.on ? 'Đang tính, chờ một chút' : 'Đang chờ máy chủ trả lời, mạng hơi chậm') }, 600)
   try {
     if (page.load) await page.load()
     if (turn !== drawTab.turn) return
     html = page.body()
-  } catch (e) { if (turn !== drawTab.turn) return; console.warn(e); bad = true; html = broken(e) }
+  } catch (e) { if (turn !== drawTab.turn) return; console.warn(e); bad = true; html = broken(e) } finally { clearTimeout(slow) }
   const y = shown === page ? el.scrollTop : 0, patched = shown === page && !!page.patch && !bad
   shown = page
   if (keypad && el.contains(keypad.input)) closePad()
@@ -2424,8 +2448,14 @@ else history.replaceState({ depth: 0 }, '', '/')
 async function start() {
   step('đọc sổ trong máy')
   if (canKeep) core().catch(() => {}) // nạp song song với việc đọc sổ
-  if (!local.on && !await openKept()) step('tải sổ từ máy tính')
-  await sync()
+  const kept = local.on || await openKept()
+  if (!kept) step('tải sổ từ máy tính')
+  // Hỏi máy chủ, đồng thời thử lại sổ trong máy; bên nào được trước thì mở bằng bên đó.
+  if (kept === null) {
+    const note = $('#boot.opening p')
+    if (note) note.textContent = 'Sổ trong máy đang bận, đang thử lại…'
+    await Promise.race([sync(), revive().then(() => window.started ? refresh().then(quiet) : sync())])
+  } else await sync()
   if (wal(ui.wallet)?.archived) ui.wallet = 0 // ví đã cất thì không có trong danh sách chọn
   await drawTab()
   window.started = true
