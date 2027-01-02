@@ -2322,15 +2322,17 @@ async function drawTab() {
     if (turn !== drawTab.turn) return
     html = page.body()
   } catch (e) { if (turn !== drawTab.turn) return; console.warn(e); bad = true; html = broken(e) } finally { clearTimeout(slow) }
-  const y = shown === page ? el.scrollTop : 0, patched = shown === page && !!page.patch && !bad
+  const y = shown === page ? el.scrollTop : 0, next = el.cloneNode(false)
+  next.innerHTML = html
+  // Số phần lớn khác đi (ví có thẻ tiết kiệm và ví không có) thì `patch` sẽ thay luôn cả `#tab`, mất hết chỗ nghe bấm: khi đó vẽ lại bên trong.
+  const patched = shown === page && !!page.patch && !bad && next.childNodes.length === el.childNodes.length
   shown = page
   if (keypad && el.contains(keypad.input)) closePad()
   el.classList.toggle('swipes', !!page.swipe)
   if (patched) {
-    const next = el.cloneNode(false)
-    next.innerHTML = html
+    next.className = el.className
     patch(el, next)
-  } else el.innerHTML = html
+  } else el.replaceChildren(...next.childNodes)
   el.scrollTop = y
   if (!bad) page.after?.(el, patched)
   $('#nav').hidden = first
@@ -2403,7 +2405,8 @@ addEventListener('online', () => { drawNet(); reconnect(); pushHide().catch(e =>
 // Rời trang thì bỏ lượt gửi đang chờ, để cửa sổ mở sau không phải đợi.
 addEventListener('pagehide', () => Store.halt())
 addEventListener('offline', () => { local.online = false; drawNet() })
-setInterval(quiet, 60000)
+// Dưới 60 giây, vì máy chủ đóng kết nối rảnh ở giây thứ 60: gửi đúng lúc đó là gặp lỗi 502.
+setInterval(quiet, 45000)
 $('#net').addEventListener('click', () => { if (stack.at(-1)?.title !== 'Đồng bộ') netPage() })
 // Tab khác hoặc bộ chạy nền vừa ghi vào bản sổ chung của máy này.
 // Đang ẩn thì chỉ ghi nhớ, khi hiện lại mới đọc: đọc lúc ẩn mà bị hệ điều hành đóng băng giữa chừng là chặn kho của cửa sổ đang dùng.
